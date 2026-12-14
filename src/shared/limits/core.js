@@ -496,14 +496,23 @@ function normalizeLimitProvider(input) {
     ? input.windows.map(normalizeLimitWindow).filter(Boolean)
     : [];
   if (provider === 'antigravity') {
-    const groupRank = (window) => {
+    const groupedQuotaLabel = /^(.+) (?:5-hour|weekly)$/i;
+    const quotaGroupOrder = ['gemini', 'gemini 4 argon', 'claude/gpt'];
+    const windowRank = (window) => {
       const label = String(window.label || '').toLowerCase();
-      if (label.includes('gemini')) return 0;
-      if (label.includes('claude') || label.includes('gpt')) return 1;
-      return 2;
+      const name = groupedQuotaLabel.exec(label)?.[1] || '';
+      if (!name) {
+        // Keep the order of legacy model pools reported by OAuth and older devices.
+        const group = label.includes('gemini') ? 0 : label.includes('claude') || label.includes('gpt') ? 1 : 2;
+        return group * WINDOW_ORDER.length + WINDOW_ORDER.indexOf(window.kind);
+      }
+      const rank = quotaGroupOrder.indexOf(name);
+      const group = rank < 0 ? quotaGroupOrder.length : rank;
+      // The summary parser groups unknown pools in service order. A stable sort
+      // must keep each new pool's two periods adjacent.
+      return group * WINDOW_ORDER.length + (group === quotaGroupOrder.length ? 0 : WINDOW_ORDER.indexOf(window.kind));
     };
-    windows.sort((a, b) => groupRank(a) - groupRank(b)
-      || WINDOW_ORDER.indexOf(a.kind) - WINDOW_ORDER.indexOf(b.kind));
+    windows.sort((a, b) => windowRank(a) - windowRank(b));
   } else if (provider === 'cursor') {
     // Cursor's official dashboard presents its two monthly model pools first,
     // followed by the optional Grok Bot allowance and on-demand spend. Generic

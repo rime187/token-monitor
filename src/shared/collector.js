@@ -1255,34 +1255,29 @@ async function collectUsageOnce(options) {
   let wslBundle = emptyWslBundle();
   let wslDetected = [];
   if (normalizedClients && options.wslScanEnabled === true) {
+    const wslOptions = {
+      clients: normalizedClients,
+      trackedClients: normalizedClients,
+      allTimeSince,
+      commandTimeoutMs,
+      allTimeTimeoutMs,
+      signal: options.signal,
+      runTokscale: runTokscaleFn,
+      logger: options.logger,
+      timeZone: periodWindows.timeZone,
+      offline: Boolean(options.offline),
+      offlinePricing: Boolean(options.offlinePricing),
+      workspaces: projectsEnabled,
+      decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
+    };
     if (options.refreshWsl) {
-      const wslResult = await collectWsl({
-        clients: normalizedClients,
-        trackedClients: normalizedClients,
-        allTimeSince,
-        commandTimeoutMs,
-        allTimeTimeoutMs,
-        signal: options.signal,
-        runTokscale: runTokscaleFn,
-        logger: options.logger,
-        decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
-      });
+      const wslResult = await collectWsl(wslOptions);
       wslBundle = wslResult.bundle;
       wslDetected = wslResult.detected;
     } else if (options.wslAnchor) {
       wslBundle = options.wslAnchor;
     } else if (!anchorUsed) {
-      const wslResult = await collectWsl({
-        clients: normalizedClients,
-        trackedClients: normalizedClients,
-        allTimeSince,
-        commandTimeoutMs,
-        allTimeTimeoutMs,
-        signal: options.signal,
-        runTokscale: runTokscaleFn,
-        logger: options.logger,
-        decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
-      });
+      const wslResult = await collectWsl(wslOptions);
       wslBundle = wslResult.bundle;
       wslDetected = wslResult.detected;
     }

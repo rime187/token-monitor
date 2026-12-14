@@ -3,13 +3,35 @@
 const { abortError } = require('../../probeDeadline');
 
 const { spawn } = require('node:child_process');
+const fs = require('node:fs/promises');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
 const https = require('node:https');
 const http = require('node:http');
 const { appVersion } = require('../../appVersion');
+const { hashKey } = require('../../hashKey');
 const { errorWithStatus } = require('../../limits/providerHelpers');
+const defaultWindowsTcpTable = require('../../windowsTcpTable');
+const defaultWindowsProcessTable = require('../../windowsProcessTable');
+const { listRunningWslDistrosAsync, wslDistroHomes } = require('../../wslUsage');
 
-const DEFAULT_PROBE_TIMEOUT_MS = 8000;
+const DEFAULT_PROBE_TIMEOUT_MS = 12000;
 const DEFAULT_RPC_TIMEOUT_MS = 12000;
+const WIN32_ANTIGRAVITY_NAME_PREFIXES = Object.freeze([
+  'language_server',
+  'language-server',
+  'agy',
+  'antigravity'
+]);
+const QUOTA_GROUP_ORDER = Object.freeze(['gemini', 'gemini 4 argon', 'claude/gpt']);
+
+function quotaGroupRank(name) {
+  const rank = QUOTA_GROUP_ORDER.indexOf(String(name || '').toLowerCase());
+  return rank < 0 ? QUOTA_GROUP_ORDER.length : rank;
+}
 
 function probeTimeoutError() {
   return errorWithStatus('unavailable', 'Antigravity probe timed out');
@@ -89,6 +111,7 @@ function isAntigravityCommand(lowerCommand) {
   if (lowerCommand.includes('--app_data_dir') && lowerCommand.includes('antigravity')) return true;
   if (lowerCommand.includes('/antigravity/') || lowerCommand.includes('\\antigravity\\')) return true;
   if (lowerCommand.includes('/antigravity.app/') || lowerCommand.includes('\\antigravity\\')) return true;
+  if (lowerCommand.includes('/.antigravity-server/') || lowerCommand.includes('\\.antigravity-server\\')) return true;
   return false;
 }
 
@@ -167,7 +190,41 @@ function commandForMatching(command) {
   return command.replace(/^"([^"]+)"(?=\s|$)/, '$1').toLowerCase();
 }
 
-function parseProcessLine(line) {
+function isDesktopHubCommand(command) {
+  return /(?:^|\s)--read_host_bridge_token_from_stdin(?:\s|$)/.test(command)
+    && extractFlag('--app_data_dir', command) === 'antigravity';
+}
+
+async function readDesktopHubs(homeDir) {
+  const directory = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  const hubs = new Map();
+  let entries;
+  try {
+    entries = await fs.readdir(directory, { withFileTypes: true });
+  } catch {
+    return hubs;
+  }
+  for (const entry of entries) {
+    const port = Number(/^hub_(\d+)\.json$/.exec(entry.name)?.[1]);
+    if (!entry.isFile() || !(port > 0 && port < 65536)) continue;
+    const file = path.join(directory, entry.name);
+    try {
+      const stat = await fs.lstat(file);
+      if (!stat.isFile() || stat.size > 4096) continue;
+      const { pid, httpPort, csrfToken } = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (!Number.isSafeInteger(pid) || pid <= 0 || httpPort !== port
+          || typeof csrfToken !== 'string' || !/^[a-f0-9-]{32,}$/i.test(csrfToken)) continue;
+      if (!hubs.has(pid) || stat.mtimeMs > hubs.get(pid).modifiedAt) {
+        hubs.set(pid, { httpPort, csrfToken, modifiedAt: stat.mtimeMs });
+      }
+    } catch {
+      // The service can replace or remove its descriptor during discovery.
+    }
+  }
+  return hubs;
+}
+
+function parseProcessLine(line, desktopHubs) {
   const trimmed = String(line || '').trim();
   if (!trimmed) return null;
   const split = trimmed.indexOf(' ');
@@ -180,18 +237,21 @@ function parseProcessLine(line) {
   const kind = antigravityProcessKind(lower);
   if (!kind) return null;
   const csrfToken = extractFlag('--csrf_token', command);
+  const desktopHub = !csrfToken && kind === 'app' && isDesktopHubCommand(lower)
+    ? desktopHubs?.get(pid)
+    : null;
   const isHubMode = isHubModeCommand(command);
   const hubPort = extractPortFlag('--hub-port', command);
-  // Desktop app/IDE language servers authenticate local requests with
-  // `--csrf_token`; tokenless matches are skipped so a later valid process can
-  // still be used. The CLI language server exposes no token flag and needs none,
+  // Desktop app/IDE language servers require a credential; newer desktop
+  // builds supply it in their hub descriptor. The CLI generally needs none,
   // EXCEPT when running in hub mode (--hub flag), which acts as a network-facing
   // RPC service and requires CSRF protection like app/IDE.
-  if ((kind !== 'cli' || isHubMode) && !csrfToken) return null;
+  if ((kind !== 'cli' || isHubMode) && !csrfToken && !desktopHub) return null;
   return {
     pid,
     kind,
-    csrfToken: csrfToken || '',
+    csrfToken: csrfToken || desktopHub?.csrfToken || '',
+    ...(desktopHub ? { desktopRpcPort: desktopHub.httpPort } : {}),
     extensionPort: extractPortFlag('--extension_server_port', command),
     extensionCsrfToken: extractFlag('--extension_server_csrf_token', command),
     hubPort: hubPort,
@@ -199,7 +259,20 @@ function parseProcessLine(line) {
   };
 }
 
-function runProcessText(cmd, args, { timeoutMs = 10000, deps = {} } = {}) {
+async function readDesktopHubsFromHomes(homeDirs) {
+  const merged = new Map();
+  for (const homeDir of homeDirs) {
+    const hubs = await readDesktopHubs(homeDir);
+    for (const [pid, hub] of hubs) {
+      if (!merged.has(pid) || hub.modifiedAt > merged.get(pid).modifiedAt) {
+        merged.set(pid, hub);
+      }
+    }
+  }
+  return merged;
+}
+
+function runProcessText(cmd, args, { timeoutMs = 10000, deps = {}, emptyOnExitOne = false, stdinText = null } = {}) {
   const spawnFn = deps.spawn || spawn;
   return new Promise((resolve, reject) => {
     const child = spawnFn(cmd, args, { windowsHide: true });
@@ -226,23 +299,28 @@ function runProcessText(cmd, args, { timeoutMs = 10000, deps = {} } = {}) {
     child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
     child.on('error', (err) => finish(reject, err));
     child.on('close', (code) => {
-      if (code !== 0) {
+      if (emptyOnExitOne && code === 1 && !stderr.trim()) {
+        finish(resolve, '');
+      } else if (code !== 0) {
         finish(reject, errorWithStatus('unavailable', stderr.trim() || `${cmd} exited ${code}`));
       } else {
         finish(resolve, stdout);
       }
     });
+    if (stdinText !== null && stdinText !== undefined && child.stdin?.write) {
+      child.stdin.write(stdinText);
+    }
     child.stdin?.end();
   });
 }
 
-function processInfosFromText(stdout) {
+function processInfosFromText(stdout, desktopHubs) {
   const infos = [];
   let sawTokenlessCsrfClient = false;
   for (const line of String(stdout || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const info = parseProcessLine(trimmed);
+    const info = parseProcessLine(trimmed, desktopHubs);
     if (info) {
       infos.push(info);
       continue;
@@ -260,8 +338,11 @@ function processInfosFromText(stdout) {
   return { infos: sortProcessInfos(infos), sawTokenlessCsrfClient };
 }
 
-function requireDetectedProcessInfos(stdout) {
-  const { infos, sawTokenlessCsrfClient } = processInfosFromText(stdout);
+async function requireDetectedProcessInfos(stdout, deps) {
+  const desktopHubs = stdout.includes('--read_host_bridge_token_from_stdin')
+    ? await readDesktopHubs(deps.homeDir || os.homedir())
+    : undefined;
+  const { infos, sawTokenlessCsrfClient } = processInfosFromText(stdout, desktopHubs);
   if (infos.length > 0) return infos;
   if (sawTokenlessCsrfClient) throw errorWithStatus('unavailable', 'Antigravity LS missing --csrf_token');
   throw errorWithStatus('notConfigured', 'Antigravity language server not running');
@@ -272,19 +353,81 @@ async function detectProcessInfosPosix(deps = {}) {
     deps,
     timeoutMs: Math.min(8000, Number(deps.timeoutMs) || 8000)
   });
-  return requireDetectedProcessInfos(stdout);
+  return requireDetectedProcessInfos(stdout, deps);
+}
+
+async function detectProcessInfosWsl(deps = {}) {
+  if (deps.includeWsl === false) return { infos: [], sawTokenlessCsrfClient: false };
+  const distros = deps.listRunningWslDistrosAsync
+    ? await deps.listRunningWslDistrosAsync(deps)
+    : await listRunningWslDistrosAsync(deps);
+  if (!Array.isArray(distros) || distros.length === 0) {
+    return { infos: [], sawTokenlessCsrfClient: false };
+  }
+  const infos = [];
+  let sawTokenlessCsrfClient = false;
+  for (const distro of distros) {
+    throwIfAborted(deps.signal);
+    let stdout;
+    try {
+      stdout = await runProcessText('wsl.exe', ['-d', distro, '--', 'ps', '-ax', '-o', 'pid=,command='], {
+        deps,
+        timeoutMs: Math.min(5000, Number(deps.timeoutMs) || 5000)
+      });
+    } catch (_) {
+      continue;
+    }
+    const homeDirs = deps.wslDistroHomes
+      ? deps.wslDistroHomes(distro, deps)
+      : wslDistroHomes(distro, deps);
+    const desktopHubs = stdout.includes('--read_host_bridge_token_from_stdin')
+      ? await readDesktopHubsFromHomes(homeDirs)
+      : undefined;
+    const parsed = processInfosFromText(stdout, desktopHubs);
+    if (parsed.sawTokenlessCsrfClient) sawTokenlessCsrfClient = true;
+    for (const info of parsed.infos) {
+      infos.push({ ...info, wslDistro: distro });
+    }
+  }
+  return { infos: sortProcessInfos(infos), sawTokenlessCsrfClient };
 }
 
 async function detectProcessInfosWin32(deps = {}) {
-  // Surface both the IDE language server and the CLI (`agy` / `antigravity-cli`)
-  // hosts; the command-line classifier (antigravityProcessKind) re-filters for
-  // precision, so a broad Name filter here is safe.
-  const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`;
-  const stdout = await runProcessText('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    deps,
-    timeoutMs: Math.min(10000, Number(deps.timeoutMs) || 10000)
-  });
-  return requireDetectedProcessInfos(stdout);
+  let stdout = null;
+  if (deps.windowsProcessTable || !deps.spawn) {
+    const processTable = deps.windowsProcessTable || defaultWindowsProcessTable;
+    const nativeList = processTable?.listWindowsProcesses?.({
+      namePrefixes: WIN32_ANTIGRAVITY_NAME_PREFIXES
+    });
+    if (Array.isArray(nativeList)) {
+      stdout = nativeList.map((entry) => `${entry.pid} ${entry.commandLine}`).join('\n');
+    }
+  }
+  if (stdout === null) {
+    // Surface both the IDE language server and the CLI (`agy` / `antigravity-cli`)
+    // hosts; the command-line classifier (antigravityProcessKind) re-filters for
+    // precision, so a broad Name filter here is safe.
+    const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`;
+    stdout = await runProcessText('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      deps,
+      timeoutMs: Math.min(10000, Number(deps.timeoutMs) || 10000)
+    });
+  }
+  const desktopHubs = stdout.includes('--read_host_bridge_token_from_stdin')
+    ? await readDesktopHubs(deps.homeDir || os.homedir())
+    : undefined;
+  const { infos, sawTokenlessCsrfClient } = processInfosFromText(stdout, desktopHubs);
+  if (infos.length > 0) return infos;
+
+  // When Antigravity is switched to WSL2, the language server runs inside the
+  // active WSL distro instead of on the Windows host.
+  const wslResult = await detectProcessInfosWsl(deps);
+  if (wslResult.infos.length > 0) return wslResult.infos;
+
+  if (sawTokenlessCsrfClient || wslResult.sawTokenlessCsrfClient) {
+    throw errorWithStatus('unavailable', 'Antigravity LS missing --csrf_token');
+  }
+  throw errorWithStatus('notConfigured', 'Antigravity language server not running');
 }
 
 async function detectProcessInfos(deps = {}) {
@@ -301,7 +444,8 @@ async function detectProcessInfo(deps = {}) {
 async function listeningPortsPosix(pid, deps = {}) {
   let stdout;
   try {
-    stdout = await runProcessText('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-p', String(pid)], {
+    const sockets = deps.ipv4LoopbackOnly ? '-i4TCP' : '-iTCP';
+    stdout = await runProcessText('lsof', ['-nP', sockets, '-sTCP:LISTEN', '-a', '-p', String(pid)], {
       deps,
       timeoutMs: Math.min(6000, Number(deps.timeoutMs) || 6000)
     });
@@ -309,7 +453,7 @@ async function listeningPortsPosix(pid, deps = {}) {
     throw errorWithStatus('unavailable', `lsof failed: ${err.message}`);
   }
   const ports = new Set();
-  const re = /:(\d+)\s+\(LISTEN\)/g;
+  const re = deps.ipv4LoopbackOnly ? /\s127\.0\.0\.1:(\d+)\s+\(LISTEN\)/g : /:(\d+)\s+\(LISTEN\)/g;
   let match;
   while ((match = re.exec(stdout)) !== null) {
     const n = Number(match[1]);
@@ -319,8 +463,157 @@ async function listeningPortsPosix(pid, deps = {}) {
   return [...ports].sort((a, b) => a - b);
 }
 
+const WSL_LISTENING_PORTS_SCRIPT = [
+  'import os, sys',
+  'pid = int(sys.argv[1])',
+  'loopback_only = sys.argv[2] == "1"',
+  'inodes = set()',
+  'fd_dir = f"/proc/{pid}/fd"',
+  'for entry in os.listdir(fd_dir):',
+  '  try:',
+  '    target = os.readlink(os.path.join(fd_dir, entry))',
+  '    if target.startswith("socket:[") and target.endswith("]"):',
+  '      inodes.add(target[8:-1])',
+  '  except OSError:',
+  '    pass',
+  'ports = set()',
+  'def scan(path, ipv4):',
+  '  try:',
+  '    with open(path, "r", encoding="utf-8") as fh:',
+  '      next(fh, None)',
+  '      for line in fh:',
+  '        parts = line.split()',
+  '        if len(parts) < 10 or parts[3] != "0A" or parts[9] not in inodes:',
+  '          continue',
+  '        addr, port_hex = parts[1].split(":")',
+  '        if loopback_only and (not ipv4 or addr.upper() != "0100007F"):',
+  '          continue',
+  '        port = int(port_hex, 16)',
+  '        if 0 < port < 65536:',
+  '          ports.add(port)',
+  '  except OSError:',
+  '    pass',
+  'scan("/proc/net/tcp", True)',
+  'if not loopback_only:',
+  '  scan("/proc/net/tcp6", False)',
+  'for port in sorted(ports):',
+  '  print(port)'
+].join('\n');
+
+const WSL_CALL_LS_SCRIPT = [
+  'import http.client, json, os, socket, ssl, sys, time',
+  'req = json.loads(sys.stdin.read())',
+  'host = req.get("host") or "127.0.0.1"',
+  'port = int(req["port"])',
+  'scheme = req.get("scheme") or "http"',
+  'desktop_pid = req.get("desktopPid")',
+  'timeout_sec = max(0.1, float(req.get("timeoutMs") or 12000) / 1000.0)',
+  'def socket_owned(pid, srv_port, cli_port):',
+  '  inodes = set()',
+  '  fd_dir = f"/proc/{pid}/fd"',
+  '  try:',
+  '    for entry in os.listdir(fd_dir):',
+  '      try:',
+  '        target = os.readlink(os.path.join(fd_dir, entry))',
+  '        if target.startswith("socket:[") and target.endswith("]"):',
+  '          inodes.add(target[8:-1])',
+  '      except OSError:',
+  '        pass',
+  '  except OSError:',
+  '    return False',
+  '  if not inodes:',
+  '    return False',
+  '  want_local = f"0100007F:{srv_port:04X}"',
+  '  want_remote = f"0100007F:{cli_port:04X}"',
+  '  try:',
+  '    with open("/proc/net/tcp", "r", encoding="utf-8") as fh:',
+  '      next(fh, None)',
+  '      for line in fh:',
+  '        parts = line.split()',
+  '        if len(parts) >= 10 and parts[3] == "01" and parts[1].upper() == want_local and parts[2].upper() == want_remote and parts[9] in inodes:',
+  '          return True',
+  '  except OSError:',
+  '    return False',
+  '  return False',
+  'sock = socket.create_connection((host, port), timeout=timeout_sec)',
+  'try:',
+  '  if desktop_pid:',
+  '    if scheme != "http" or host != "127.0.0.1":',
+  '      print(json.dumps({"error": "Invalid Antigravity desktop RPC endpoint", "status": "unavailable"}))',
+  '      sys.exit(0)',
+  '    local_port = sock.getsockname()[1]',
+  '    owned = socket_owned(int(desktop_pid), port, local_port)',
+  '    if not owned:',
+  '      time.sleep(0.02)',
+  '      owned = socket_owned(int(desktop_pid), port, local_port)',
+  '    if not owned:',
+  '      print(json.dumps({"error": "Antigravity no longer owns the connected RPC socket", "status": "unavailable"}))',
+  '      sys.exit(0)',
+  '  if scheme == "https":',
+  '    ctx = ssl._create_unverified_context()',
+  '    conn = http.client.HTTPSConnection(host, port, timeout=timeout_sec, context=ctx)',
+  '    conn.sock = ctx.wrap_socket(sock, server_hostname=host)',
+  '  else:',
+  '    conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)',
+  '    conn.sock = sock',
+  '  payload = json.dumps(req.get("body") or {}).encode("utf-8")',
+  '  headers = {',
+  '    "content-type": "application/json",',
+  '    "content-length": str(len(payload)),',
+  '    "connect-protocol-version": "1",',
+  '    "x-codeium-csrf-token": str(req.get("csrfToken") or ""),',
+  '    "user-agent": str(req.get("userAgent") or ""),',
+  '    "connection": "close"',
+  '  }',
+  '  conn.request("POST", req["path"], body=payload, headers=headers)',
+  '  res = conn.getresponse()',
+  '  body = res.read().decode("utf-8", errors="replace")',
+  '  print(json.dumps({"statusCode": res.status, "body": body}))',
+  'except Exception as exc:',
+  '  print(json.dumps({"error": str(exc), "status": "unavailable"}))',
+  'finally:',
+  '  try:',
+  '    sock.close()',
+  '  except Exception:',
+  '    pass'
+].join('\n');
+
+async function listeningPortsWsl(distro, pid, deps = {}) {
+  let stdout;
+  try {
+    stdout = await runProcessText(
+      'wsl.exe',
+      ['-d', distro, '--', 'python3', '-c', WSL_LISTENING_PORTS_SCRIPT, String(pid), deps.ipv4LoopbackOnly ? '1' : '0'],
+      {
+        deps,
+        timeoutMs: Math.min(6000, Number(deps.timeoutMs) || 6000)
+      }
+    );
+  } catch (err) {
+    throw errorWithStatus('unavailable', `WSL listening port discovery failed: ${err.message}`);
+  }
+  const ports = new Set();
+  for (const line of stdout.split(/\r?\n/)) {
+    const n = Number(line.trim());
+    if (Number.isFinite(n) && n > 0 && n < 65536) ports.add(n);
+  }
+  if (ports.size === 0) throw errorWithStatus('unavailable', 'no listening ports for antigravity LS');
+  return [...ports].sort((a, b) => a - b);
+}
+
 async function listeningPortsWin32(pid, deps = {}) {
-  const script = `Get-NetTCPConnection -OwningProcess ${pid} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort`;
+  if (deps.windowsTcpTable || !deps.spawn) {
+    const tcpTable = deps.windowsTcpTable || defaultWindowsTcpTable;
+    const nativePorts = tcpTable?.readWindowsListeningPorts?.(pid, {
+      ipv4LoopbackOnly: Boolean(deps.ipv4LoopbackOnly)
+    });
+    if (Array.isArray(nativePorts)) {
+      if (nativePorts.length === 0) throw errorWithStatus('unavailable', 'no listening ports for antigravity LS');
+      return nativePorts;
+    }
+  }
+  const loopbackFilter = deps.ipv4LoopbackOnly ? " | Where-Object LocalAddress -eq '127.0.0.1'" : '';
+  const script = `Get-NetTCPConnection -OwningProcess ${pid} -State Listen -ErrorAction SilentlyContinue${loopbackFilter} | Select-Object -ExpandProperty LocalPort`;
   const stdout = await runProcessText('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
     deps,
     timeoutMs: Math.min(6000, Number(deps.timeoutMs) || 6000)
@@ -335,6 +628,7 @@ async function listeningPortsWin32(pid, deps = {}) {
 }
 
 async function listeningPorts(pid, deps = {}) {
+  if (deps.wslDistro) return listeningPortsWsl(deps.wslDistro, pid, deps);
   const platform = deps.platform || process.platform;
   if (platform === 'win32') return listeningPortsWin32(pid, deps);
   return listeningPortsPosix(pid, deps);
@@ -350,22 +644,154 @@ function statusFromHttpCode(code) {
   return 'unavailable';
 }
 
-function callLs({
+async function desktopSocketOwned(port, pid, localPort, timeoutMs, deps) {
+  if ((deps.platform || process.platform) === 'win32') {
+    if (deps.windowsTcpTable || !deps.spawn) {
+      const tcpTable = deps.windowsTcpTable || defaultWindowsTcpTable;
+      const nativeOwned = tcpTable?.isWindowsLoopbackTcpSocketOwned?.({
+        localPort: port,
+        remotePort: localPort,
+        owningPid: pid
+      });
+      if (typeof nativeOwned === 'boolean') return nativeOwned;
+    }
+    // Starting PowerShell for each RPC can consume the entire probe deadline.
+    const netstat = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+    const table = await runProcessText(netstat, ['-no', '-p', 'tcp'], { timeoutMs, deps });
+    const peer = table.split(/\r?\n/).map((line) => line.trim().split(/\s+/)).find(
+      ([protocol, local, remote, , owner]) => protocol === 'TCP' && owner === String(pid)
+        && local === `127.0.0.1:${port}` && remote === `127.0.0.1:${localPort}`
+    );
+    if (!peer) return false;
+    if (peer[3] === 'ESTABLISHED') return true;
+    // State names may be localized. Ask for the numeric state via the cmdlet.
+    const script = `Get-NetTCPConnection -OwningProcess ${pid} -State Established -LocalAddress 127.0.0.1 -LocalPort ${port} -RemoteAddress 127.0.0.1 -RemotePort ${localPort} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`;
+    const output = await runProcessText('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs, deps });
+    return output.split(/\r?\n/).some((line) => line.trim() === String(pid));
+  }
+  const output = await runProcessText('lsof', ['-nP', '-a', '-p', String(pid), '-i4TCP', '-sTCP:ESTABLISHED', '-Fn'], { timeoutMs, deps, emptyOnExitOne: true });
+  return output.split(/\r?\n/).includes(`n127.0.0.1:${port}->127.0.0.1:${localPort}`);
+}
+
+async function connectVerifiedDesktopSocket(port, pid, timeoutMs, parentSignal, deps) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = parentSignal ? AbortSignal.any([timeout, parentSignal]) : timeout;
+  const socket = net.createConnection({ host: '127.0.0.1', port, signal });
+  // The HTTP client has not attached its socket listeners yet.
+  const ignoreSocketError = () => {};
+  socket.on('error', ignoreSocketError);
+  try {
+    await once(socket, 'connect', { signal });
+    const localPort = socket.localPort;
+    const ownershipDeps = { ...deps, signal };
+    let owned = await desktopSocketOwned(port, pid, localPort, timeoutMs, ownershipDeps);
+    throwIfAborted(signal);
+    if (!owned && !socket.destroyed) {
+      // The handshake can finish before the server accepts the connection.
+      await delay(20, undefined, { signal });
+      if (!socket.destroyed) {
+        owned = await desktopSocketOwned(port, pid, localPort, timeoutMs, ownershipDeps);
+      }
+    }
+    throwIfAborted(signal);
+    if (!owned || socket.destroyed) throw errorWithStatus('unavailable', 'Antigravity no longer owns the connected RPC socket');
+    return socket;
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
+
+async function callLsWsl({
+  wslDistro,
   scheme,
   port,
   csrfToken,
+  desktopPid,
   method,
   body,
   host = '127.0.0.1',
   timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
   signal
-}) {
+}, deps = {}) {
+  if (desktopPid && (scheme !== 'http' || host !== '127.0.0.1' || !Number.isSafeInteger(desktopPid) || desktopPid <= 0)) {
+    throw errorWithStatus('unavailable', 'Invalid Antigravity desktop RPC endpoint');
+  }
+  const stdout = await runProcessText('wsl.exe', ['-d', wslDistro, '--', 'python3', '-c', WSL_CALL_LS_SCRIPT], {
+    timeoutMs,
+    deps: { ...deps, signal },
+    stdinText: JSON.stringify({
+      scheme,
+      port,
+      host,
+      desktopPid: desktopPid || null,
+      path: `/${LS_SERVICE}/${method}`,
+      csrfToken,
+      body: body || {},
+      userAgent: USER_AGENT,
+      timeoutMs
+    })
+  });
+  let envelope;
+  try {
+    envelope = JSON.parse(String(stdout || '').trim());
+  } catch (err) {
+    throw errorWithStatus('unavailable', `parse error: ${err.message}`);
+  }
+  if (envelope?.error) {
+    throw errorWithStatus(envelope.status || 'unavailable', envelope.error);
+  }
+  const statusCode = Number(envelope?.statusCode);
+  const text = String(envelope?.body || '');
+  if (statusCode === 200) {
+    try { return JSON.parse(text); }
+    catch (err) { throw errorWithStatus('unavailable', `parse error: ${err.message}`); }
+  }
+  let status = statusFromHttpCode(statusCode);
+  try {
+    const parsed = JSON.parse(text);
+    const message = String(parsed?.message || parsed?.error || '').toLowerCase();
+    if (message.includes('csrf')) status = 'unauthorized';
+  } catch (_) {}
+  const error = errorWithStatus(status, `${method} returned ${statusCode}`);
+  if (Number.isInteger(statusCode)) error.httpStatus = statusCode;
+  throw error;
+}
+
+function callLs({
+  wslDistro,
+  scheme,
+  port,
+  csrfToken,
+  desktopPid,
+  method,
+  body,
+  host = '127.0.0.1',
+  timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  signal
+}, deps = {}) {
+  if (wslDistro) {
+    return callLsWsl({
+      wslDistro, scheme, port, csrfToken, desktopPid, method, body, host, timeoutMs, signal
+    }, deps);
+  }
+  if (desktopPid && (scheme !== 'http' || host !== '127.0.0.1' || !Number.isSafeInteger(desktopPid) || desktopPid <= 0)) {
+    return Promise.reject(errorWithStatus('unavailable', 'Invalid Antigravity desktop RPC endpoint'));
+  }
   const transport = scheme === 'https' ? https : http;
   const payload = Buffer.from(JSON.stringify(body || {}));
   return new Promise((resolve, reject) => {
     const req = transport.request({
       host,
       port,
+      ...(desktopPid ? {
+        // Supplying createConnection without an agent keeps the request buffered
+        // until the callback hands it the verified socket.
+        createConnection: (_options, done) => {
+          void connectVerifiedDesktopSocket(port, desktopPid, timeoutMs, signal, deps)
+            .then((socket) => done(null, socket), done);
+        }
+      } : {}),
       method: 'POST',
       path: `/${LS_SERVICE}/${method}`,
       headers: {
@@ -432,8 +858,10 @@ const CC_MODEL_BLACKLIST = new Set([
 function poolForModel(label, modelId) {
   const lc = `${label || ''} ${modelId || ''}`.toLowerCase();
   if (lc.includes('argon')) return 'Gemini 4 Argon';
+  if (lc.includes('neon')) return 'Gemini 4 Neon';
   if (lc.includes('gemini') && lc.includes('pro')) return 'Gemini Pro';
   if (lc.includes('gemini') && lc.includes('flash')) return 'Gemini Flash';
+  if (lc.includes('gemini')) return 'Gemini Pro';
   return 'Claude';
 }
 
@@ -457,11 +885,19 @@ function quotaRemainingFraction(bucket) {
 }
 
 function quotaGroupName(displayName) {
-  const name = String(displayName || '').trim();
+  const name = typeof displayName === 'string' ? displayName.trim().replace(/\s+/g, ' ') : '';
   const lower = name.toLowerCase();
   if (/^gemini(?:\s+models)?$/.test(lower)) return 'Gemini';
-  if (lower.includes('claude') || lower.includes('gpt')) return 'Claude/GPT';
-  return name || 'Quota';
+  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models)?$/.test(lower)) return 'Claude/GPT';
+  if (lower === 'gemini 4 argon') return 'Gemini 4 Argon';
+  if (!name) return 'Quota';
+  // RPC and OAuth can report different subsets. Derive the same shortened
+  // name from the full name, with room for the period within the Hub limit.
+  const maxNameLength = 32 - ' 5-hour'.length;
+  const clean = name.replace(/[^a-z0-9 +._/-]/gi, '').replace(/ +/g, ' ').trim();
+  if (clean === name && clean.length <= maxNameLength) return clean;
+  const suffix = `-${hashKey('antigravity-quota-group', lower).slice(-8)}`;
+  return `${(clean || 'Quota').slice(0, maxNameLength - suffix.length).trimEnd()}${suffix}`;
 }
 
 function quotaBucketKind(bucket) {
@@ -483,33 +919,30 @@ function quotaBucketKind(bucket) {
 function quotaSummaryWindows(payload) {
   const summary = payload?.response || payload?.summary || payload;
   const groups = Array.isArray(summary?.groups) ? summary.groups : [];
+  const namedGroups = groups
+    .map((group) => ({ name: quotaGroupName(group?.displayName), buckets: group?.buckets }))
+    .sort((a, b) => quotaGroupRank(a.name) - quotaGroupRank(b.name));
   const windows = [];
-  for (const group of groups) {
-    const groupName = quotaGroupName(group?.displayName);
-    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+  for (const { name, buckets } of namedGroups) {
+    const session = [];
+    const weekly = [];
+    for (const bucket of Array.isArray(buckets) ? buckets : []) {
       const kind = quotaBucketKind(bucket);
       if (!kind) continue;
       const remainingFraction = quotaRemainingFraction(bucket);
       const disabled = bucket?.disabled === true;
-      windows.push({
+      (kind === 'session' ? session : weekly).push({
         kind,
-        name: `${groupName} ${kind === 'session' ? '5-hour' : 'weekly'}`,
+        name: `${name} ${kind === 'session' ? '5-hour' : 'weekly'}`,
         remainingFraction: disabled ? null : remainingFraction,
         resetTime: parseResetTime(bucket?.resetTime),
         resetDescription: typeof bucket?.description === 'string' ? bucket.description : '',
         showMeter: !disabled && remainingFraction !== null
       });
     }
+    windows.push(...session, ...weekly);
   }
-  const groupRank = (name) => {
-    const lower = name.toLowerCase();
-    if (lower.includes('argon')) return 1;
-    if (lower.startsWith('gemini ')) return 0;
-    if (lower.startsWith('claude/gpt ')) return 2;
-    return 3;
-  };
-  const kindRank = (kind) => kind === 'session' ? 0 : 1;
-  return windows.sort((a, b) => groupRank(a.name) - groupRank(b.name) || kindRank(a.kind) - kindRank(b.kind));
+  return windows;
 }
 
 function modelsFromConfigs(configs) {
@@ -544,34 +977,45 @@ function collapsePools(models) {
       pools.set(name, { name, remainingFraction: m.remainingFraction, resetTime: m.resetTime });
     }
   }
-  const order = ['Gemini Pro', 'Gemini Flash', 'Claude', 'Gemini 4 Argon'];
+  const order = ['Gemini Pro', 'Gemini Flash', 'Claude', 'Gemini 4 Argon', 'Gemini 4 Neon'];
   return order.flatMap((name) => (pools.has(name) ? [pools.get(name)] : []));
 }
 
 function endpointCandidates(processInfo, listenPorts) {
+  const wslMeta = processInfo.wslDistro ? { wslDistro: processInfo.wslDistro } : {};
+  if (processInfo.desktopRpcPort) {
+    const port = processInfo.desktopRpcPort;
+    // Require the port to still belong to the matching process before sending its token.
+    return listenPorts.includes(port)
+      ? [{ scheme: 'http', port, csrfToken: processInfo.csrfToken, desktopPid: processInfo.pid, ...wslMeta }]
+      : [];
+  }
   const candidates = [];
   // Try explicit hub port first if available (most authoritative and fastest).
   if (processInfo.hubPort) {
     candidates.push({
       scheme: 'https',
       port: processInfo.hubPort,
-      csrfToken: processInfo.csrfToken
+      csrfToken: processInfo.csrfToken,
+      ...wslMeta
     });
     candidates.push({
       scheme: 'http',
       port: processInfo.hubPort,
-      csrfToken: processInfo.csrfToken
+      csrfToken: processInfo.csrfToken,
+      ...wslMeta
     });
   }
   for (const port of listenPorts) {
-    candidates.push({ scheme: 'https', port, csrfToken: processInfo.csrfToken });
-    candidates.push({ scheme: 'http',  port, csrfToken: processInfo.csrfToken });
+    candidates.push({ scheme: 'https', port, csrfToken: processInfo.csrfToken, ...wslMeta });
+    candidates.push({ scheme: 'http',  port, csrfToken: processInfo.csrfToken, ...wslMeta });
   }
   if (processInfo.extensionPort) {
     candidates.push({
       scheme: 'http',
       port: processInfo.extensionPort,
-      csrfToken: processInfo.extensionCsrfToken || processInfo.csrfToken
+      csrfToken: processInfo.extensionCsrfToken || processInfo.csrfToken,
+      ...wslMeta
     });
   }
   return candidates;
@@ -605,13 +1049,17 @@ function prioritizeCandidate(resolved, candidates) {
     candidate.scheme !== resolved.scheme
     || candidate.port !== resolved.port
     || candidate.csrfToken !== resolved.csrfToken
+    || candidate.desktopPid !== resolved.desktopPid
+    || candidate.wslDistro !== resolved.wslDistro
   ))];
 }
 
 function sameEndpoint(left, right) {
   return left.scheme === right.scheme
     && left.port === right.port
-    && left.csrfToken === right.csrfToken;
+    && left.csrfToken === right.csrfToken
+    && left.desktopPid === right.desktopPid
+    && left.wslDistro === right.wslDistro;
 }
 
 function dedupeCandidates(candidates) {
@@ -703,7 +1151,7 @@ async function groupedQuotaFromCandidates(candidates, call, {
             method: 'GetUserStatus',
             body: { metadata: PROBE_METADATA },
             signal
-          }, probeDeadlineMs, 1000);
+          }, probeDeadlineMs, candidate.wslDistro ? 2500 : 1000);
           accountPlan =
             firstTrimmedString(identity?.userStatus?.userTier?.name)
             || preferredPlanInfoName(identity?.userStatus?.planStatus?.planInfo)
@@ -807,14 +1255,7 @@ async function probe(deps = {}) {
   const call = deps.callLs || callLs;
   let lastError = errorWithStatus('notConfigured', 'Antigravity language server not running');
 
-  try {
-    const infos = await promiseBeforeDeadline(
-      (timeoutMs) => detectedProcessInfos({ ...runtimeDeps, timeoutMs }),
-      probeDeadlineMs,
-      DEFAULT_RPC_TIMEOUT_MS,
-      signal
-    );
-
+  const probeProcessInfos = async (candidateInfos) => {
     // Probe scheduling contract:
     // - source priority is independent of ps/PID order;
     // - same-source processes run concurrently, with grouped quota before legacy;
@@ -823,7 +1264,8 @@ async function probe(deps = {}) {
     // - preflight failure lowers priority but never drops a quota candidate; and
     // - discovery keeps the full provider deadline when no explicit hub competes.
     for (const kind of PROCESS_KIND_ORDER) {
-      const sourceInfos = infos.filter((info) => info.kind === kind);
+      const sourceInfos = candidateInfos.filter((info) => info.kind === kind);
+      if (sourceInfos.length === 0) continue;
       const halfDeadlineMs = () => (
         Date.now() + Math.max(1, Math.floor(remainingMs(probeDeadlineMs) / 2))
       );
@@ -838,7 +1280,12 @@ async function probe(deps = {}) {
           const discovery = (async () => {
             try {
               const ports = await promiseBeforeDeadline(
-                (timeoutMs) => listPorts(info.pid, { ...runtimeDeps, timeoutMs }),
+                (timeoutMs) => listPorts(info.pid, {
+                  ...runtimeDeps,
+                  timeoutMs,
+                  ipv4LoopbackOnly: Boolean(info.desktopRpcPort),
+                  ...(info.wslDistro ? { wslDistro: info.wslDistro } : {})
+                }),
                 discoveryBudgetMs,
                 DEFAULT_RPC_TIMEOUT_MS,
                 signal
@@ -920,8 +1367,14 @@ async function probe(deps = {}) {
         }
 
         let candidates = entry.candidates;
+        // Modern desktop hub builds (2.34+) always serve grouped quota and must
+        // not split their deadline or downgrade into legacy pools on transient
+        // latency; older builds keep the split budget for legacy fallback.
+        const summaryDeadlineMs = entry.info?.desktopRpcPort && !entry.fallbackCandidates
+          ? probeDeadlineMs
+          : halfDeadlineMs();
         let grouped = await groupedQuotaFromCandidates(candidates, call, {
-          summaryDeadlineMs: halfDeadlineMs(),
+          summaryDeadlineMs,
           probeDeadlineMs,
           signal
         });
@@ -962,7 +1415,9 @@ async function probe(deps = {}) {
       const groupedResults = groupedOutcome.results;
       for (const result of groupedResults) lastError = result.lastError || lastError;
 
-      const candidatesByProcess = groupedResults.filter((entry) => entry.candidates.length > 0);
+      const candidatesByProcess = groupedResults.filter((entry) => (
+        entry.candidates.length > 0 && !entry.info?.desktopRpcPort
+      ));
       if (candidatesByProcess.length === 0) continue;
 
       const legacyResults = await Promise.all(candidatesByProcess.map((entry) => (
@@ -975,6 +1430,39 @@ async function probe(deps = {}) {
       const legacy = legacyResults.find((result) => result.snapshot);
       if (legacy?.snapshot) return { ...legacy.snapshot, sourceDetail: kind };
       for (const result of legacyResults) lastError = result.lastError || lastError;
+    }
+    return null;
+  };
+
+  try {
+    const infos = await promiseBeforeDeadline(
+      (timeoutMs) => detectedProcessInfos({ ...runtimeDeps, timeoutMs }),
+      probeDeadlineMs,
+      DEFAULT_RPC_TIMEOUT_MS,
+      signal
+    );
+
+    const primary = await probeProcessInfos(infos);
+    if (primary) return primary;
+
+    if (
+      (deps.platform || process.platform) === 'win32'
+      && !deps.detectProcessInfos
+      && !deps.detectProcessInfo
+      && !infos.some((info) => info.wslDistro)
+      && remainingMs(probeDeadlineMs) > 500
+    ) {
+      const wslResult = await promiseBeforeDeadline(
+        (timeoutMs) => detectProcessInfosWsl({ ...runtimeDeps, timeoutMs }),
+        probeDeadlineMs,
+        4000,
+        signal
+      ).catch(() => ({ infos: [] }));
+      throwIfAborted(signal);
+      if (wslResult.infos.length > 0) {
+        const wslSnapshot = await probeProcessInfos(normalizeProcessInfos(wslResult.infos));
+        if (wslSnapshot) return wslSnapshot;
+      }
     }
     throw lastError;
   } finally {
@@ -1001,5 +1489,6 @@ module.exports = {
   _poolForModel: poolForModel,
   _quotaSummaryWindows: quotaSummaryWindows,
   _quotaBucketKind: quotaBucketKind,
-  _endpointCandidates: endpointCandidates
+  _endpointCandidates: endpointCandidates,
+  _detectProcessInfosWsl: detectProcessInfosWsl
 };

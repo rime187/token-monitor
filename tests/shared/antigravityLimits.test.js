@@ -736,3 +736,31 @@ test('fetchAntigravityLimits preserves Gemini 4 Argon from OAuth when local RPC 
   ]);
 });
 
+test('fetchAntigravityLimits keeps new grouped pools like Gemini 4 Neon adjacent without interleaving', async () => {
+  const result = await fetchAntigravityLimits({}, {
+    antigravityProbe: async () => ({
+      accountPlan: 'Google AI Pro',
+      accountEmail: 'neon@example.com',
+      sourceDetail: 'app',
+      windows: [
+        { name: 'Gemini 5-hour', kind: 'session', remainingFraction: 0.9 },
+        { name: 'Gemini weekly', kind: 'weekly', remainingFraction: 0.85 },
+        { name: 'Claude/GPT 5-hour', kind: 'session', remainingFraction: 0.7 },
+        { name: 'Claude/GPT weekly', kind: 'weekly', remainingFraction: 0.6 },
+        { name: 'Gemini 4 Neon 5-hour', kind: 'session', remainingFraction: 0.97 },
+        { name: 'Gemini 4 Neon weekly', kind: 'weekly', remainingFraction: 0.92 }
+      ]
+    })
+  });
+
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.windows.map((w) => w.label), [
+    'Gemini 5-hour',
+    'Gemini weekly',
+    'Claude/GPT 5-hour',
+    'Claude/GPT weekly',
+    'Gemini 4 Neon 5-hour',
+    'Gemini 4 Neon weekly'
+  ]);
+});
+

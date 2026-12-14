@@ -1,6 +1,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 
 const probe = require('../../src/shared/providers/antigravity/probe');
@@ -138,6 +141,118 @@ function fakeSpawn(stdout, { exitCode = 0, stderr = '' } = {}) {
     return child;
   };
 }
+
+test('desktop daemon discovery matches the live process and only uses its declared HTTP listener', async (t) => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'antigravity-daemon-'));
+  t.after(() => fs.rm(homeDir, { recursive: true, force: true }));
+  const dir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  await fs.mkdir(dir, { recursive: true });
+  const csrfToken = 'ea1dbb2a-65a8-4766-a155-8e70f032f4ac';
+  await fs.writeFile(path.join(dir, 'hub_4242.json'), JSON.stringify({ pid: 123, httpPort: 4242, csrfToken }));
+  await fs.writeFile(path.join(dir, 'hub_4243.json'), JSON.stringify({ pid: 456, httpPort: 4244, csrfToken }));
+  const command = '/Applications/Antigravity.app/Contents/Resources/bin/language_server --app_data_dir antigravity --read_host_bridge_token_from_stdin';
+  const infos = await probe.detectProcessInfos({
+    platform: 'darwin',
+    homeDir,
+    spawn: fakeSpawn(`123 ${command}\n456 ${command}\n789 ${command}`)
+  });
+  assert.deepEqual(infos.map(({ pid }) => pid), [123]);
+  assert.deepEqual(probe._endpointCandidates(infos[0], [4242, 9000]), [{ scheme: 'http', port: 4242, csrfToken, desktopPid: 123 }]);
+  assert.deepEqual(probe._endpointCandidates(infos[0], [9000]), []);
+});
+
+for (const platform of ['darwin', 'win32']) {
+  test(`desktop RPC retries the same socket and sends credentials after verification (${platform})`, async (t) => {
+    const http = require('node:http');
+    const { once } = require('node:events');
+    const pid = process.pid;
+    let checks = 0;
+    let peer;
+    let connections = 0;
+    let received = 0;
+    let token;
+    const server = http.createServer((req, res) => {
+      token = req.headers['x-codeium-csrf-token'];
+      req.resume();
+      res.end('{"verified":true}');
+    });
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    server.on('connection', (socket) => {
+      peer = socket;
+      connections++;
+      socket.on('data', (chunk) => { received += chunk.length; });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = server.address().port;
+    const result = await probe.callLs({
+      scheme: 'http', port, desktopPid: pid, csrfToken: 'fixture-token',
+      method: 'Heartbeat', timeoutMs: 3000
+    }, {
+      platform,
+      spawn(command, args) {
+        assert.equal(received, 0);
+        checks++;
+        if (platform === 'win32') {
+          assert.match(command, /\\System32\\netstat\.exe$/i);
+          assert.deepEqual(args, ['-no', '-p', 'tcp']);
+          const server = `127.0.0.1:${port}`;
+          if (checks === 1) return fakeSpawn(`TCP ${server} 127.0.0.1:1 ESTABLISHED ${pid}\r\n`)();
+          const client = `127.0.0.1:${peer.remotePort}`;
+          return fakeSpawn(`  TCP   ${server}   ${client}   ESTABLISHED   ${pid}\r\n`)();
+        }
+        assert.equal(command, 'lsof');
+        assert.ok(args.includes(String(pid)));
+        if (checks === 1) return fakeSpawn('', { exitCode: 1 })();
+        return fakeSpawn(`n127.0.0.1:${port}->127.0.0.1:${peer.remotePort}\n`)();
+      }
+    });
+    assert.deepEqual(result, { verified: true });
+    assert.equal(token, 'fixture-token');
+    assert.equal(checks, 2);
+    assert.equal(connections, 1);
+  });
+}
+
+test('desktop RPC sends no bytes when the connected peer does not belong to the descriptor PID', async (t) => {
+  const net = require('node:net');
+  const { once } = require('node:events');
+  let received = 0;
+  let closePeer;
+  const closed = new Promise((resolve) => { closePeer = resolve; });
+  const server = net.createServer((socket) => {
+    socket.on('data', (chunk) => { received += chunk.length; });
+    socket.once('close', closePeer);
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await assert.rejects(probe.callLs({
+    scheme: 'http',
+    port: server.address().port,
+    desktopPid: 2147483647,
+    csrfToken: 'fixture-token',
+    method: 'Heartbeat',
+    timeoutMs: 3000
+  }));
+  await closed;
+  assert.equal(received, 0);
+});
+
+test('desktop daemon port discovery requires an exact TCP IPv4 loopback listener', async () => {
+  const stdout = [
+    'server 123 user 3u IPv6 TCP [::1]:4242 (LISTEN)',
+    'server 123 user 4u IPv4 TCP 192.0.2.1:4242 (LISTEN)',
+    'server 123 user 5u IPv4 TCP 127.0.0.1:4321 (LISTEN)',
+    'server 123 user 6u IPv4 TCP 127.0.0.1:4300->127.0.0.1:4242 (ESTABLISHED)'
+  ].join('\n');
+  const ports = await probe.listeningPorts(123, {
+    platform: 'darwin',
+    ipv4LoopbackOnly: true,
+    spawn: fakeSpawn(stdout)
+  });
+  assert.deepEqual(ports, [4321]);
+});
 
 test('detectProcessInfo (posix) returns the highest-priority Antigravity source', async () => {
   const stdout = [
@@ -1272,4 +1387,218 @@ test('probe keeps the full discovery budget when there is no explicit hub port',
 
   assert.equal(discoveryResolved, true, 'discovery must be allowed to finish after half the deadline');
   assert.equal(result.accountEmail, 'nohub@example.com');
+});
+
+test('detectProcessInfos (win32) prefers native windowsProcessTable without spawning PowerShell', async (t) => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'antigravity-win-native-'));
+  t.after(() => fs.rm(homeDir, { recursive: true, force: true }));
+  const dir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  await fs.mkdir(dir, { recursive: true });
+  const csrfToken = '11223344-5566-7788-99aa-bbccddeeff00';
+  await fs.writeFile(path.join(dir, 'hub_49832.json'), JSON.stringify({ pid: 34980, httpPort: 49832, csrfToken }));
+
+  let spawned = false;
+  const infos = await probe.detectProcessInfos({
+    platform: 'win32',
+    homeDir,
+    windowsProcessTable: {
+      listWindowsProcesses: () => [{
+        pid: 34980,
+        name: 'language_server.exe',
+        commandLine: 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe --standalone --app_data_dir antigravity --read_host_bridge_token_from_stdin'
+      }]
+    },
+    spawn: () => {
+      spawned = true;
+      throw new Error('PowerShell should not be spawned when native process table succeeds');
+    }
+  });
+  assert.equal(spawned, false);
+  assert.equal(infos.length, 1);
+  assert.equal(infos[0].pid, 34980);
+  assert.equal(infos[0].desktopRpcPort, 49832);
+  assert.equal(infos[0].csrfToken, csrfToken);
+});
+
+test('listeningPorts (win32) prefers native windowsTcpTable and falls back to PowerShell on null', async () => {
+  let spawned = false;
+  const nativePorts = await probe.listeningPorts(34980, {
+    platform: 'win32',
+    ipv4LoopbackOnly: true,
+    windowsTcpTable: {
+      readWindowsListeningPorts: (pid, opts) => {
+        assert.equal(pid, 34980);
+        assert.equal(opts.ipv4LoopbackOnly, true);
+        return [49831, 49832];
+      }
+    },
+    spawn: () => {
+      spawned = true;
+      throw new Error('PowerShell should not be spawned');
+    }
+  });
+  assert.equal(spawned, false);
+  assert.deepEqual(nativePorts, [49831, 49832]);
+
+  const fallbackPorts = await probe.listeningPorts(34980, {
+    platform: 'win32',
+    windowsTcpTable: { readWindowsListeningPorts: () => null },
+    spawn: fakeSpawn('49832\r\n')
+  });
+  assert.deepEqual(fallbackPorts, [49832]);
+});
+
+test('detectProcessInfos (win32) discovers Antigravity language_server running inside WSL2 when Windows has none', async (t) => {
+  const wslHome = await fs.mkdtemp(path.join(os.tmpdir(), 'antigravity-wsl-home-'));
+  t.after(() => fs.rm(wslHome, { recursive: true, force: true }));
+  const daemonDir = path.join(wslHome, '.gemini', 'antigravity', 'daemon');
+  await fs.mkdir(daemonDir, { recursive: true });
+  const csrfToken = 'abcdef01-2345-6789-abcd-ef0123456789';
+  await fs.writeFile(path.join(daemonDir, 'hub_37335.json'), JSON.stringify({
+    pid: 141693,
+    httpPort: 37335,
+    csrfToken
+  }));
+
+  const spawnCalls = [];
+  const infos = await probe.detectProcessInfos({
+    platform: 'win32',
+    windowsProcessTable: { listWindowsProcesses: () => [] },
+    listRunningWslDistrosAsync: async () => ['Ubuntu-26.04'],
+    wslDistroHomes: () => [wslHome],
+    spawn: (cmd, args) => {
+      spawnCalls.push({ cmd, args });
+      return fakeSpawn(
+        '141693 /home/leeys/.antigravity-server/bin/2.40.0/language_server --standalone --app_data_dir antigravity --read_host_bridge_token_from_stdin\n'
+      )();
+    }
+  });
+
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].cmd, 'wsl.exe');
+  assert.deepEqual(spawnCalls[0].args.slice(0, 4), ['-d', 'Ubuntu-26.04', '--', 'ps']);
+  assert.equal(infos.length, 1);
+  assert.equal(infos[0].pid, 141693);
+  assert.equal(infos[0].wslDistro, 'Ubuntu-26.04');
+  assert.equal(infos[0].desktopRpcPort, 37335);
+  assert.equal(infos[0].csrfToken, csrfToken);
+  assert.deepEqual(probe._endpointCandidates(infos[0], [37335]), [{
+    scheme: 'http',
+    port: 37335,
+    csrfToken,
+    desktopPid: 141693,
+    wslDistro: 'Ubuntu-26.04'
+  }]);
+});
+
+test('callLs routes WSL endpoints through wsl.exe with CSRF token on stdin only', async () => {
+  const { EventEmitter } = require('node:events');
+  let capturedCmd;
+  let capturedArgs;
+  let capturedStdin = '';
+  const response = await probe.callLs({
+    wslDistro: 'Ubuntu-26.04',
+    scheme: 'http',
+    port: 37335,
+    desktopPid: 141693,
+    csrfToken: 'secret-wsl-token',
+    method: 'RetrieveUserQuotaSummary',
+    body: { forceRefresh: true }
+  }, {
+    spawn: (cmd, args) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = {
+        write: (chunk) => { capturedStdin += String(chunk); },
+        end: () => {
+          setImmediate(() => {
+            child.stdout.emit('data', Buffer.from(JSON.stringify({
+              statusCode: 200,
+              body: JSON.stringify({ groups: [{ displayName: 'Gemini Models', buckets: [] }] })
+            })));
+            child.emit('close', 0);
+          });
+        }
+      };
+      child.kill = () => {};
+      return child;
+    }
+  });
+
+  assert.equal(capturedCmd, 'wsl.exe');
+  assert.equal(capturedArgs.join(' ').includes('secret-wsl-token'), false, 'CSRF token must never appear on CLI args');
+  const stdinPayload = JSON.parse(capturedStdin);
+  assert.equal(stdinPayload.csrfToken, 'secret-wsl-token');
+  assert.equal(stdinPayload.desktopPid, 141693);
+  assert.equal(stdinPayload.port, 37335);
+  assert.equal(response.groups[0].displayName, 'Gemini Models');
+});
+
+test('poolForModel and quotaSummaryWindows keep Gemini 4 Neon distinct from Claude', () => {
+  assert.equal(probe._poolForModel('Gemini 4 Neon', 'MODEL_GEMINI_4_NEON'), 'Gemini 4 Neon');
+  assert.equal(probe._poolForModel('Gemini Future', 'MODEL_GEMINI_FUTURE'), 'Gemini Pro');
+  const pools = probe._collapsePools([
+    { label: 'Gemini 4 Neon', modelId: 'MODEL_GEMINI_4_NEON', remainingFraction: 0.97, resetTime: null },
+    { label: 'Claude Opus', modelId: 'MODEL_CLAUDE_OPUS', remainingFraction: 0.5, resetTime: null }
+  ]);
+  assert.deepEqual(pools.map((p) => [p.name, p.remainingFraction]), [
+    ['Claude', 0.5],
+    ['Gemini 4 Neon', 0.97]
+  ]);
+  const windows = probe._quotaSummaryWindows({
+    groups: [
+      {
+        displayName: 'Gemini 4 Neon',
+        buckets: [
+          { bucketId: 'neon-weekly', remainingFraction: 0.8 },
+          { bucketId: 'neon-5h', remainingFraction: 0.95 }
+        ]
+      },
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gemini-weekly', remainingFraction: 0.7 },
+          { bucketId: 'gemini-5h', remainingFraction: 0.9 }
+        ]
+      },
+      {
+        displayName: 'Claude and GPT',
+        buckets: [
+          { bucketId: 'claude-5h', remainingFraction: 0.6 }
+        ]
+      }
+    ]
+  });
+  assert.deepEqual(windows.map((w) => w.name), [
+    'Gemini 5-hour',
+    'Gemini weekly',
+    'Claude/GPT 5-hour',
+    'Gemini 4 Neon 5-hour',
+    'Gemini 4 Neon weekly'
+  ]);
+});
+
+test('desktop hub process does not downgrade to legacy GetUserStatus when grouped quota fails', async () => {
+  const methods = [];
+  const err = await probe.probe({
+    detectProcessInfos: async () => [{
+      pid: 34980,
+      kind: 'app',
+      csrfToken: 'desktop-token',
+      desktopRpcPort: 49832
+    }],
+    listeningPorts: async () => [49832],
+    callLs: async ({ method }) => {
+      methods.push(method);
+      if (method === 'GetUnleashData') return {};
+      if (method === 'RetrieveUserQuotaSummary') throw probe._errorWithStatus('unavailable', 'upstream timeout');
+      throw new Error(`unexpected legacy fallback method: ${method}`);
+    }
+  }).catch((error) => error);
+
+  assert.equal(err.status, 'unavailable');
+  assert.deepEqual(methods, ['GetUnleashData', 'RetrieveUserQuotaSummary']);
 });

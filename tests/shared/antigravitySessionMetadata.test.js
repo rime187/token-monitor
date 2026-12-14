@@ -1291,3 +1291,39 @@ for (const removal of ['deletion', 'blanking']) {
     } finally { handle?.stop(); handle = null; }
   });
 }
+
+test('readSummaries falls back to WSL sqlite reader when 9P open throws database is locked', () => {
+  const { readSummaries } = require('../../src/shared/providers/antigravity/sessionMetadata');
+  const dbPath = '\\\\wsl$\\Ubuntu-26.04\\home\\leeys\\.gemini\\antigravity\\conversation_summaries.db';
+  const fakeSqlite = {
+    DatabaseSync() {
+      throw new Error('database is locked');
+    }
+  };
+  let capturedInput = '';
+  let capturedArgs = null;
+  const result = readSummaries(dbPath, fakeSqlite, new Set(['conv-1', 'conv-missing']), {
+    wslExecFileSync: (cmd, args, opts) => {
+      assert.equal(cmd, 'wsl.exe');
+      capturedArgs = args;
+      capturedInput = opts.input;
+      return JSON.stringify({
+        summaries: {
+          'conv-1': {
+            title: 'WSL Session',
+            preview: '',
+            workspace_uris: '["file:///home/leeys/projects/demo"]'
+          }
+        },
+        misses: ['conv-missing']
+      });
+    }
+  });
+  assert.deepEqual(capturedArgs.slice(0, 4), ['-d', 'Ubuntu-26.04', '--', 'python3']);
+  assert.deepEqual(JSON.parse(capturedInput), {
+    path: '/home/leeys/.gemini/antigravity/conversation_summaries.db',
+    ids: ['conv-1', 'conv-missing']
+  });
+  assert.equal(result.summaries.get('conv-1').title, 'WSL Session');
+  assert.equal(result.misses.has('conv-missing'), true);
+});

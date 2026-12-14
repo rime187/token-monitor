@@ -1,11 +1,13 @@
 'use strict';
 
+const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { antigravityDataRoots } = require('./selfSync');
 const { antigravityCliDataDir } = require('../../clientSources');
+const { parseWslUncPath } = require('../../wslUsage');
 
 // Deferred like cursor: importing this resolver must not emit Node's
 // experimental node:sqlite warning for collectors that never see an Antigravity row.
@@ -86,7 +88,73 @@ function projectFromWorkspaceUris(workspaceUris, context) {
   return null;
 }
 
-function readSummaries(dbPath, sqlite, wantedIds) {
+const WSL_SQLITE_READER_SCRIPT = [
+  'import json, sqlite3, sys, urllib.parse',
+  'req = json.loads(sys.stdin.read())',
+  'uri = "file:" + urllib.parse.quote(req["path"], safe="/") + "?mode=ro"',
+  'conn = sqlite3.connect(uri, uri=True, timeout=0.5)',
+  'try:',
+  '  conn.execute("PRAGMA busy_timeout = 250")',
+  '  cur = conn.cursor()',
+  '  has = cur.execute("SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'conversation_summaries\'").fetchone()',
+  '  if not has:',
+  '    print("null")',
+  '    sys.exit(0)',
+  '  cols = {row[1] for row in cur.execute("PRAGMA table_info(conversation_summaries)").fetchall()}',
+  '  selected = ["title", "preview", "workspace_uris"] + [c for c in ("parent_conversation_id", "agent_name") if c in cols]',
+  '  sql = f"SELECT {\', \'.join(selected)} FROM conversation_summaries WHERE conversation_id = ?"',
+  '  summaries = {}',
+  '  misses = []',
+  '  for cid in req["ids"]:',
+  '    try:',
+  '      row = cur.execute(sql, (cid,)).fetchone()',
+  '      if row is None:',
+  '        misses.append(cid)',
+  '      else:',
+  '        summaries[cid] = dict(zip(selected, row))',
+  '    except Exception:',
+  '      pass',
+  '  print(json.dumps({"summaries": summaries, "misses": misses}))',
+  'finally:',
+  '  conn.close()'
+].join('\n');
+
+function readSummariesViaWsl(dbPath, wantedIds, deps = {}) {
+  const parsed = parseWslUncPath(dbPath);
+  if (!parsed) return null;
+  if (process.env.NODE_TEST_CONTEXT && !deps.wslExecFileSync) return null;
+  const execFileSync = deps.wslExecFileSync || childProcess.execFileSync;
+  const ids = [...wantedIds];
+  if (ids.length === 0) return { summaries: new Map(), misses: new Set() };
+  try {
+    const raw = execFileSync(
+      'wsl.exe',
+      ['-d', parsed.distro, '--', 'python3', '-c', WSL_SQLITE_READER_SCRIPT],
+      {
+        input: JSON.stringify({ path: parsed.posixPath, ids }),
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true
+      }
+    );
+    const payload = JSON.parse(String(raw || '').trim() || 'null');
+    if (!payload || typeof payload !== 'object') return null;
+    const summaries = new Map();
+    for (const [id, row] of Object.entries(payload.summaries || {})) {
+      summaries.set(id, row);
+    }
+    const misses = new Set(Array.isArray(payload.misses) ? payload.misses : []);
+    return { summaries, misses };
+  } catch (_) {
+    return null;
+  }
+}
+
+function readSummaries(dbPath, sqlite, wantedIds, deps = {}) {
+  if (typeof sqlite?.DatabaseSync !== 'function') {
+    return readSummariesViaWsl(dbPath, wantedIds, deps);
+  }
   let db;
   try {
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
@@ -104,7 +172,7 @@ function readSummaries(dbPath, sqlite, wantedIds) {
         ? new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map((column) => String(column.name)))
         : null;
     } catch (_) {
-      return null;
+      return readSummariesViaWsl(dbPath, wantedIds, deps);
     }
     if (!hasTable) return null;
 
@@ -117,7 +185,7 @@ function readSummaries(dbPath, sqlite, wantedIds) {
         `SELECT ${['title', 'preview', 'workspace_uris', ...optional].join(', ')} FROM conversation_summaries WHERE conversation_id = ?`
       );
     } catch (_) {
-      return null;
+      return readSummariesViaWsl(dbPath, wantedIds, deps);
     }
 
     for (const id of wantedIds) {
@@ -136,7 +204,7 @@ function readSummaries(dbPath, sqlite, wantedIds) {
     }
     return { summaries, misses };
   } catch (_) {
-    return null;
+    return readSummariesViaWsl(dbPath, wantedIds, deps);
   } finally {
     try { db?.close(); } catch (_) { /* A failed read must not fail collection. */ }
   }
@@ -169,8 +237,8 @@ function resolveSessionMetadata(sessionIds, context = {}) {
     }
 
     const wanted = new Set([...sessionIds].filter((id) => !cached.validatedIds.has(id) && !cached.misses.has(id)));
-    if (stamp && wanted.size > 0 && typeof sqlite?.DatabaseSync === 'function') {
-      const read = readSummaries(dbPath, sqlite, wanted);
+    if (stamp && wanted.size > 0 && (typeof sqlite?.DatabaseSync === 'function' || parseWslUncPath(dbPath))) {
+      const read = readSummaries(dbPath, sqlite, wanted, context.deps);
       if (read) {
         for (const [id, row] of read.summaries) {
           cached.summaries.set(id, row);
@@ -267,5 +335,6 @@ module.exports = {
   cleanTitle,
   antigravityConversationSummaryCandidates,
   readSummaries,
+  readSummariesViaWsl,
   resolveSessionMetadata
 };

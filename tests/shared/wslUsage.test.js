@@ -545,3 +545,87 @@ test('collectWslUsage logs and skips a home that throws, keeps others', async ()
   assert.equal(logs.length, 1);
   assert.match(logs[0], /Debian/);
 });
+
+test('parseRunningWslDistros decodes both UTF-16LE and UTF-8 (WSL_UTF8=1) buffers', () => {
+  const { parseRunningWslDistros, parseWslUncPath, expandWslTokscaleClients } = require('../../src/shared/wslUsage');
+  assert.deepEqual(
+    parseRunningWslDistros(Buffer.from('Ubuntu-26.04\r\nDebian\r\n', 'utf16le')),
+    ['Ubuntu-26.04', 'Debian']
+  );
+  assert.deepEqual(
+    parseRunningWslDistros(Buffer.from('Ubuntu-26.04\nAlpine\n', 'utf8')),
+    ['Ubuntu-26.04', 'Alpine']
+  );
+  assert.deepEqual(parseWslUncPath('\\\\wsl$\\Ubuntu-26.04\\home\\leeys'), {
+    distro: 'Ubuntu-26.04',
+    posixPath: '/home/leeys'
+  });
+  assert.deepEqual(parseWslUncPath('\\\\wsl.localhost\\Ubuntu-26.04\\root'), {
+    distro: 'Ubuntu-26.04',
+    posixPath: '/root'
+  });
+  assert.equal(
+    expandWslTokscaleClients('antigravity,codex'),
+    'antigravity,antigravity-cli,antigravity-extension,codex'
+  );
+});
+
+test('collectWslUsage prefers native in-WSL tokscale for SQLite tools and falls back on error', async () => {
+  const home = '\\\\wsl$\\Ubuntu-26.04\\home\\leeys';
+  const deps = {
+    platform: 'win32',
+    exec: (cmd) => (cmd === 'reg' ? 'Lxss' : Buffer.from('Ubuntu-26.04\n', 'utf8')),
+    readdirSync: () => ['leeys'],
+    existsSync: (p) => p === `${home}\\.gemini\\antigravity\\conversations`
+  };
+  const nativeCalls = [];
+  let hostCalls = 0;
+  const { bundle, detected } = await collectWslUsage({
+    clients: 'antigravity',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 5000,
+    runTokscale: async () => {
+      hostCalls += 1;
+      return { entries: [] };
+    }
+  }, {
+    ...deps,
+    runWslTokscale: async (args) => {
+      nativeCalls.push(args);
+      return {
+        entries: [{
+          client: 'antigravity-extension',
+          sessionId: 'wsl-conv-1',
+          model: 'gemini-4-neon',
+          input: 1000,
+          output: 200,
+          cost: 0.1
+        }]
+      };
+    }
+  });
+  assert.deepEqual(detected, ['antigravity']);
+  assert.equal(hostCalls, 0);
+  assert.equal(nativeCalls.length, 3);
+  assert.equal(nativeCalls[0].distro, 'Ubuntu-26.04');
+  assert.equal(nativeCalls[0].posixHome, '/home/leeys');
+  assert.equal(bundle.today.clients.antigravity, 1200);
+  assert.equal(bundle.allTime.clients.antigravity, 1200);
+
+  // If native WSL tokscale throws, it falls back cleanly to host runTokscale.
+  let fallbackUsed = 0;
+  const fallback = await collectWslUsage({
+    clients: 'antigravity',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 5000,
+    runTokscale: async () => {
+      fallbackUsed += 1;
+      return { entries: [{ client: 'antigravity', sessionId: 's', model: 'm', input: 5, output: 0, cost: 0 }] };
+    }
+  }, {
+    ...deps,
+    runWslTokscale: async () => { throw new Error('linux binary unavailable'); }
+  });
+  assert.equal(fallbackUsed, 3);
+  assert.equal(fallback.bundle.today.clients.antigravity, 5);
+});
