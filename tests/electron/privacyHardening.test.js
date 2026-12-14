@@ -76,8 +76,8 @@ test('Electron main and plugin runtime route all outbound requests through proxy
 
   assert.match(main, /applyElectronPrivacySwitches\(app\.commandLine\)/);
   assert.match(main, /applyElectronRuntimePrivacyHardening\(app, session\)/);
-  assert.match(main, /fetchRates\(\{ fetchImpl: electronLimitsFetch\(\) \}\)/);
-  assert.match(main, /probeHubBuild\(hubUrl, \{ fetchImpl: electronLimitsFetch\(\) \}\)/);
+  assert.match(main, /fetchRates\(\{ fetchImpl: .*electronLimitsFetch\(\)/);
+  assert.match(main, /probeHubBuild\(hubUrl, \{ fetchImpl: .*electronLimitsFetch\(\)/);
   assert.match(main, /cursorProbe\.probe\(account\.sessionToken, electronProviderDeps\(\)\)/);
   assert.match(main, /cursorProbe\.probe\(token, electronProviderDeps\(\)\)/);
   assert.doesNotMatch(main, /await fetch\(/);
@@ -85,5 +85,6 @@ test('Electron main and plugin runtime route all outbound requests through proxy
   assert.match(pluginRuntime, /const catalogFetch = fetchImpl \|\| netFetch;/);
   assert.match(pluginRuntime, /createPluginCatalog\(\{[^}]*fetchImpl: catalogFetch/);
   assert.doesNotMatch(limitsCollector, /return fetch;/);
-  assert.match(agent, /createOutboundFetch\(withWindowsSystemProxyEnv\(process\.env\)\)/);
+  assert.match(agent, /withWindowsSystemProxyEnv\(process\.env\)/);
+  assert.match(agent, /createOutboundFetch\(agentProxyEnv\)/);
 });

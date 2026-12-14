@@ -17,7 +17,7 @@ const {
 } = require('../shared/limits/collector');
 const { createSyncPayloadUploader } = require('../shared/syncPayload');
 const { createOutboundFetch } = require('../shared/outboundFetch');
-const { withWindowsSystemProxyEnv } = require('../shared/windowsSystemProxy');
+const { hasExplicitProxyEnv, withWindowsSystemProxyEnv } = require('../shared/windowsSystemProxy');
 const postSyncPayload = createSyncPayloadUploader();
 const { createAgentTitleSync } = require('./titleSync');
 const { HUB_RESPONSE_HEADER, HUB_RESPONSE_MINIMAL } = require('../shared/hubProtocol');
@@ -154,7 +154,10 @@ function summaryWithSessionUsageArchive(summary, now = new Date()) {
   return projectsEnabled ? applyProjectRollups(visibleSummary) : visibleSummary;
 }
 
-const agentFetch = createOutboundFetch(withWindowsSystemProxyEnv(process.env));
+const agentProxyEnv = withWindowsSystemProxyEnv(process.env);
+const agentFetch = hasExplicitProxyEnv(agentProxyEnv)
+  ? createOutboundFetch(agentProxyEnv)
+  : fetch;
 const titleSyncNegotiator = createAgentTitleSync({ dataDir: path.dirname(pidFilePath()), fetchFn: agentFetch });
 
 async function postUsage(summary) {

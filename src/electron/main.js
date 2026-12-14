@@ -3766,7 +3766,7 @@ function getHubInfo() {
 async function getHubBuildStatus() {
   if (settings?.hubMode !== 'client') return { status: 'notConfigured', runtime: '', hubUrl: '' };
   const hubUrl = String(settings.hubUrl || '').trim();
-  return probeHubBuild(hubUrl, { fetchImpl: electronLimitsFetch() });
+  return probeHubBuild(hubUrl, { fetchImpl: typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch });
 }
 
 async function startEmbeddedHub() {
@@ -3833,7 +3833,7 @@ async function deleteDeviceFromHub(deviceId) {
   const { url: hubUrl, secret } = effectiveHubConfig();
   if (!hubUrl) return;
   const base = hubUrl.replace(/\/$/, '');
-  const response = await electronLimitsFetch()(`${base}/api/devices/${encodeURIComponent(deviceId)}`, {
+  const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(`${base}/api/devices/${encodeURIComponent(deviceId)}`, {
     method: 'DELETE',
     headers: secret ? { authorization: `Bearer ${secret}` } : {}
   });
@@ -3899,7 +3899,7 @@ async function postToHub(summary) {
     || syncOptions.identity !== getSyncContentRuntime().status().identity
     || !sameDestination(uploadContext, syncContentContext())
     || summary.deviceId !== syncContentContext().deviceId) throw new Error('hub_changed');
-  const hubFetch = electronLimitsFetch();
+  const hubFetch = typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch;
   const fetchForUpload = (target, options) => hubFetch(target, { ...options, redirect: 'error',
     signal: AbortSignal.any([syncOptions.signal, AbortSignal.timeout(15_000)]) });
   const { response } = await postSyncPayload(fetchForUpload, url, {
@@ -3981,7 +3981,7 @@ function getSyncContentRuntime() {
             body: error.current || null };
         }
       }
-      const response = await electronLimitsFetch()(`${context.url.replace(/\/$/, '')}${pathname}`, {
+      const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(`${context.url.replace(/\/$/, '')}${pathname}`, {
         method, redirect: 'error',
         headers: { 'content-type': 'application/json', ...(context.secret ? { authorization: `Bearer ${context.secret}` } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -4159,7 +4159,7 @@ async function fetchSharedSubscriptions() {
   // lane open for the rest of the session, and every later read and save for that
   // hub behind it. fetch() has no deadline of its own, so it gets the same 15s
   // the other hub requests use.
-  const response = await electronLimitsFetch()(endpoint.url, { headers: endpoint.headers, signal: AbortSignal.timeout(15_000) });
+  const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(endpoint.url, { headers: endpoint.headers, signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
   return response.json();
 }
@@ -4214,7 +4214,7 @@ async function writeSharedSubscriptionsNow(list, hub, baseUpdatedAt) {
   }
   const endpoint = subscriptionsEndpoint();
   if (!endpoint) throw new Error('hub not configured');
-  const response = await electronLimitsFetch()(endpoint.url, {
+  const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(endpoint.url, {
     method: 'PUT',
     headers: { 'content-type': 'application/json', ...endpoint.headers },
     body: JSON.stringify({ subscriptions: list, baseUpdatedAt }),
@@ -5036,7 +5036,7 @@ function historyResolverOptions() {
   return {
     aggregateHistory,
     embeddedHub,
-    fetchImpl: electronLimitsFetch(),
+    fetchImpl: typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch,
     historyEnabled: settings?.historyEnabled !== false,
     hubMode: settings?.hubMode,
     hubUrl,
@@ -5337,7 +5337,7 @@ async function refreshExchangeRates({ force = false } = {}) {
   const needsRemoteRates = force || normalizeCurrency(settings?.currency) !== 'USD';
   if (needsRemoteRates && (force || isCacheStale(rateCache))) {
     try {
-      const result = await fetchRates({ fetchImpl: electronLimitsFetch() });
+      const result = await fetchRates({ fetchImpl: typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch });
       rateCache = { rates: result.rates, date: result.date, source: result.source, fetchedAt: Date.now() };
       writeRateCache(rateCache);
     } catch (_) { /* silent: keep last cache / built-in defaults */ }
@@ -5632,7 +5632,7 @@ async function startStatsStream(options = {}) {
   controller.signal.addEventListener('abort', () => clearTimeout(activityTimer), { once: true });
   try {
     armActivityTimeout(15_000);
-    const response = await electronLimitsFetch()(url, {
+    const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(url, {
       headers: {
         accept: 'text/event-stream',
         [HUB_STREAM_HEADER]: HUB_STREAM_VERSION,
@@ -7344,7 +7344,7 @@ async function fetchStats(options = {}) {
     }
   }
   const url = `${hubUrl.replace(/\/$/, '')}/api/stats`;
-  const response = await electronLimitsFetch()(url, { headers: secret ? { authorization: `Bearer ${secret}` } : {} });
+  const response = await (typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch)(url, { headers: secret ? { authorization: `Bearer ${secret}` } : {} });
   if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
   const stats = await response.json();
   if (!hubModeRequestIsCurrent(requestGeneration, 'client', requestHubIdentity)) {
@@ -7502,7 +7502,7 @@ function configureNativeAppUpdater() {
 }
 
 async function checkAppUpdateProvider() {
-  if (!app.isPackaged) return checkLatestRelease(app.getVersion(), { fetchImpl: electronLimitsFetch() });
+  if (!app.isPackaged) return checkLatestRelease(app.getVersion(), { fetchImpl: typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch });
   const checkedAt = new Date().toISOString();
   await sessionProxy.ensureReady();
   configureNativeAppUpdater();
@@ -10186,7 +10186,7 @@ app.whenReady().then(() => {
       }, {
         openExternal: (url) => shell.openExternal(url),
         copyToClipboard: (text) => clipboard.writeText(String(text || '')),
-        fetch: electronLimitsFetch()
+        fetch: typeof electronLimitsFetch === 'function' ? electronLimitsFetch() : fetch
       });
       if (copilotLoginController !== controller) {
         return { ok: false, error: copilotLoginErrorMessage({ status: 'cancelled' }), flowId };

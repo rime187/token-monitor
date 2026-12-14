@@ -214,7 +214,7 @@ function readWindowsSystemProxy(deps = {}) {
   const platform = deps.platform || process.platform;
   if (platform !== 'win32') return null;
   const env = deps.env || process.env;
-  if (!deps.readNative && env?.NODE_TEST_CONTEXT) return null;
+  if (!deps.readNative && (env?.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT)) return null;
 
   if (typeof deps.readNative === 'function') {
     try {
