@@ -3,6 +3,7 @@
 const { BlockList, isIP } = require('node:net');
 const { Agent, Dispatcher, EnvHttpProxyAgent } = require('undici');
 const { cleanProxyUrl, resolveProxyConfig } = require('../shared/outboundFetch');
+const { BLOCKING_LOOPBACK_PROXY_URL, withWindowsSystemProxyEnv } = require('../shared/windowsSystemProxy');
 
 /**
  * App-scoped proxy for the widget's outbound provider traffic (#988).
@@ -40,9 +41,10 @@ const PROXY_ENV_KEYS = [
   'all_proxy', 'ALL_PROXY',
   'no_proxy', 'NO_PROXY'
 ];
-// RFC 6761 guarantees `.invalid` never resolves. An unusable proxy setting is
-// routed here so both stacks refuse the request instead of going direct.
-const BLOCKING_PROXY_URL = 'http://proxy.invalid:1';
+// Guaranteed-closed numeric loopback port (RFC 863 discard). An unusable proxy
+// setting is routed here so both stacks fail closed with zero DNS lookup
+// instead of leaking a hostname query or falling back to direct connections.
+const BLOCKING_PROXY_URL = BLOCKING_LOOPBACK_PROXY_URL;
 const MAX_NO_PROXY_LENGTH = 2000;
 
 // Chromium's implicit bypass rules (net/docs/proxy.md): loopback and
@@ -308,17 +310,63 @@ function chromiumBypassRules(entries) {
 }
 
 /**
+ * Effective proxy env for spawned subprocesses and worker threads (tokscale,
+ * CLI limit fallbacks, WSL downloads, Codex local-usage WebSocket).
+ * Precedence: app setting (fail-closed if invalid) > process env > Windows OS
+ * system proxy. Sets both lowercase and uppercase variables because Rust, Go,
+ * Python and Node tools disagree on case precedence.
+ */
+function subprocessProxyEnv(settings = {}, env = process.env, deps = {}) {
+  const proxy = effectiveAppProxy(settings);
+  if (proxy) {
+    const next = { ...env };
+    for (const key of PROXY_ENV_KEYS) delete next[key];
+    const bypassEntries = proxy.bypass.map((entry) => entry.key);
+    for (const local of ['localhost', '127.0.0.1', '::1']) {
+      if (!bypassEntries.includes(local) && !bypassEntries.includes('*')) bypassEntries.push(local);
+    }
+    const noProxy = bypassEntries.join(',');
+    next.http_proxy = proxy.url;
+    next.https_proxy = proxy.url;
+    next.HTTP_PROXY = proxy.url;
+    next.HTTPS_PROXY = proxy.url;
+    next.no_proxy = noProxy;
+    next.NO_PROXY = noProxy;
+    return next;
+  }
+  return withWindowsSystemProxyEnv(env, deps);
+}
+
+/**
  * The Chromium session config for the effective app proxy, or `null` when the
  * session should follow the OS. `{ mode: 'system' }` is what restores
  * Electron's own default once a configured proxy is cleared.
+ *
+ * When `env` is explicitly supplied and no app proxy setting is active, a valid
+ * non-authenticated `http(s)://` proxy env var is also mirrored into Chromium
+ * so Chromium-only paths (Claude web, Cursor web, electron-updater) honor shell
+ * proxy vars on Windows/macOS too.
  */
-function sessionProxyConfig(settings = {}) {
+function sessionProxyConfig(settings = {}, env = null) {
   const proxy = effectiveAppProxy(settings);
-  if (!proxy) return null;
+  if (proxy) {
+    return {
+      mode: 'fixed_servers',
+      proxyRules: proxy.url,
+      proxyBypassRules: chromiumBypassRules(proxy.bypass)
+    };
+  }
+  if (!env || typeof env !== 'object') return null;
+  const fromEnv = resolveProxyConfig(env);
+  const envRaw = fromEnv.httpsProxy || fromEnv.httpProxy;
+  if (!envRaw) return null;
+  const parsed = parseProxyUrl(envRaw);
+  if (parsed.error || !parsed.url) return null;
+  const bypass = parsedNoProxyEntries(fromEnv.noProxy).entries;
   return {
     mode: 'fixed_servers',
-    proxyRules: proxy.url,
-    proxyBypassRules: chromiumBypassRules(proxy.bypass)
+    proxyRules: parsed.url,
+    proxyBypassRules: chromiumBypassRules(bypass)
   };
 }
 
@@ -404,6 +452,7 @@ function createProxyReadyFetch(fetchImpl, ensureReady) {
 
 module.exports = {
   AppProxyAgent,
+  BLOCKING_PROXY_URL,
   createProxyReadyFetch,
   createSessionProxyApplier,
   effectiveAppProxy,
@@ -414,5 +463,6 @@ module.exports = {
   normalizeProxyUrl,
   outboundRouteForSettings,
   proxyUrlError,
-  sessionProxyConfig
+  sessionProxyConfig,
+  subprocessProxyEnv
 };

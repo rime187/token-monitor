@@ -5,6 +5,7 @@ const test = require('node:test');
 
 const {
   AppProxyAgent,
+  BLOCKING_PROXY_URL,
   createSessionProxyApplier,
   networkProxySource,
   noProxyError,
@@ -12,7 +13,8 @@ const {
   normalizeProxyUrl,
   outboundRouteForSettings,
   proxyUrlError,
-  sessionProxyConfig
+  sessionProxyConfig,
+  subprocessProxyEnv
 } = require('../../src/electron/networkProxy');
 const { resolveProxyConfig } = require('../../src/shared/outboundFetch');
 
@@ -171,16 +173,61 @@ test('the proxy setting replaces every proxy env var and inherits no NO_PROXY', 
 // A hand-edited settings.json value the form would refuse must not quietly turn
 // into a direct connection on a network where direct access is the problem —
 // on either stack, which is what the settings form reports.
-test('an invalid proxy setting blocks both stacks instead of going direct', () => {
+test('an invalid proxy setting blocks both stacks without issuing a DNS query', () => {
+  assert.equal(BLOCKING_PROXY_URL, 'http://127.0.0.1:9');
   for (const proxyUrl of ['socks5://127.0.0.1:7897', 'http://user:pass@127.0.0.1:7897']) {
     const route = outboundRouteForSettings({ proxyUrl }, { HTTPS_PROXY: 'http://env:1' });
-    assert.equal(resolveProxyConfig(route.env).httpsProxy, 'http://proxy.invalid:1');
+    assert.equal(resolveProxyConfig(route.env).httpsProxy, BLOCKING_PROXY_URL);
     assert.equal(route.deps.EnvHttpProxyAgent, AppProxyAgent);
     assert.equal(networkProxySource({ proxyUrl }, {}), 'invalid');
     const session = sessionProxyConfig({ proxyUrl });
     assert.equal(session.mode, 'fixed_servers');
-    assert.equal(session.proxyRules, 'http://proxy.invalid:1');
+    assert.equal(session.proxyRules, BLOCKING_PROXY_URL);
   }
+});
+
+test('subprocessProxyEnv enforces app setting > env > Windows system proxy', () => {
+  const appEnv = subprocessProxyEnv(
+    { proxyUrl: '127.0.0.1:7897', noProxy: 'example.com' },
+    { HTTP_PROXY: 'http://stale:1', NO_PROXY: '*', PATH: '/bin' },
+    { readSystemProxy: () => ({ httpProxy: 'http://127.0.0.1:7890', httpsProxy: 'http://127.0.0.1:7890', noProxy: 'localhost' }) }
+  );
+  assert.equal(appEnv.http_proxy, 'http://127.0.0.1:7897');
+  assert.equal(appEnv.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(appEnv.NO_PROXY, 'example.com,localhost,127.0.0.1,::1');
+  assert.equal(appEnv.PATH, '/bin');
+
+  const invalidAppEnv = subprocessProxyEnv({ proxyUrl: 'socks5://127.0.0.1:1080' }, {});
+  assert.equal(invalidAppEnv.HTTPS_PROXY, BLOCKING_PROXY_URL);
+  assert.equal(invalidAppEnv.http_proxy, BLOCKING_PROXY_URL);
+
+  const shellEnv = subprocessProxyEnv(
+    {},
+    { HTTPS_PROXY: 'http://127.0.0.1:8080', PATH: '/bin' },
+    { readSystemProxy: () => ({ httpProxy: 'http://127.0.0.1:7890', httpsProxy: 'http://127.0.0.1:7890', noProxy: 'localhost' }) }
+  );
+  assert.equal(shellEnv.HTTPS_PROXY, 'http://127.0.0.1:8080');
+
+  const osEnv = subprocessProxyEnv(
+    {},
+    { PATH: '/bin' },
+    { readSystemProxy: () => ({ httpProxy: 'http://127.0.0.1:7890', httpsProxy: 'http://127.0.0.1:7890', noProxy: 'localhost,127.0.0.1,::1', unsupportedOnly: false }) }
+  );
+  assert.equal(osEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(osEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(osEnv.no_proxy, 'localhost,127.0.0.1,::1');
+});
+
+test('sessionProxyConfig mirrors a valid env proxy into Chromium when env is supplied', () => {
+  assert.equal(sessionProxyConfig({}, {}), null);
+  assert.deepEqual(
+    sessionProxyConfig({}, { HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'corp.example' }),
+    {
+      mode: 'fixed_servers',
+      proxyRules: 'http://127.0.0.1:7890',
+      proxyBypassRules: 'corp.example,*.corp.example'
+    }
+  );
 });
 
 test('the reported source follows setting > env > system', () => {

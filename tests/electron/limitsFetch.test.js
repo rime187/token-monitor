@@ -114,10 +114,10 @@ test('every widget provider probe takes the runtime transport', () => {
   // MiMo's exchange and the Chromium session follow the same setting, and
   // every settings save re-applies the session so a failed apply is retried.
   assert.match(main, /createMimoExchangeFetch\(\{\s*session: \{ resolveProxy: createProxyReadyFetch\([^;]+sessionProxy\.ensureReady\(\)\) \},\s*getRoute: networkProxyRoute/);
-  assert.match(main, /getConfig: \(\) => sessionProxyConfig\(settings \|\| \{\}\)/);
+  assert.match(main, /getConfig: \(\) => sessionProxyConfig\(settings \|\| \{\}, process\.env\)/);
   // An unsupported bypass entry is refused at save time, like an unusable URL.
   assert.match(main, /const bypassError = noProxyError\(patch\.noProxy\);\s*if \(bypassError\) throw new Error\(bypassError\);/);
-  assert.match(main, /const proxySettingChanged = [^;]+;\s*void sessionProxy\.apply\(\)/);
+  assert.match(main, /const proxySettingChanged = [^;]+;[\s\S]{0,200}void sessionProxy\.apply\(\)/);
   assert.match(main, /fetch: electronLimitsFetch\(\)/);
   assert.match(main, /opencodeGoApi\.fetchGoApi\(apiKey, \{\s*fetch: electronLimitsFetch\(\)/);
   // Every settings-side validation that can refuse to save a credential.

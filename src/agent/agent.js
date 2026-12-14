@@ -16,6 +16,8 @@ const {
   parseLimitProviders
 } = require('../shared/limits/collector');
 const { createSyncPayloadUploader } = require('../shared/syncPayload');
+const { createOutboundFetch } = require('../shared/outboundFetch');
+const { withWindowsSystemProxyEnv } = require('../shared/windowsSystemProxy');
 const postSyncPayload = createSyncPayloadUploader();
 const { createAgentTitleSync } = require('./titleSync');
 const { HUB_RESPONSE_HEADER, HUB_RESPONSE_MINIMAL } = require('../shared/hubProtocol');
@@ -152,14 +154,15 @@ function summaryWithSessionUsageArchive(summary, now = new Date()) {
   return projectsEnabled ? applyProjectRollups(visibleSummary) : visibleSummary;
 }
 
-const titleSyncNegotiator = createAgentTitleSync({ dataDir: path.dirname(pidFilePath()), fetchFn: fetch });
+const agentFetch = createOutboundFetch(withWindowsSystemProxyEnv(process.env));
+const titleSyncNegotiator = createAgentTitleSync({ dataDir: path.dirname(pidFilePath()), fetchFn: agentFetch });
 
 async function postUsage(summary) {
   const authHeaders = secret ? { authorization: `Bearer ${secret}` } : {};
   const titleSyncOptions = await titleSyncNegotiator.negotiate({
     hubUrl, headers: authHeaders, deviceId: summary.deviceId || deviceId, enabled: syncSessionTitles
   });
-  const { response } = await postSyncPayload((url, options) => fetch(url, { ...options, redirect: 'error' }), `${hubUrl}/api/ingest`, {
+  const { response } = await postSyncPayload((url, options) => agentFetch(url, { ...options, redirect: 'error' }), `${hubUrl}/api/ingest`, {
     headers: {
       'content-type': 'application/json',
       [HUB_RESPONSE_HEADER]: HUB_RESPONSE_MINIMAL,

@@ -85,8 +85,23 @@ function changedAny(previous, next, keys) {
   return keys.some((key) => !equalSetting(previous?.[key], next?.[key]));
 }
 
+const PROXY_ENV_FINGERPRINT_KEYS = Object.freeze([
+  'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'
+]);
+
+function proxyEnvFingerprint(env) {
+  if (!env || typeof env !== 'object') return null;
+  const entries = PROXY_ENV_FINGERPRINT_KEYS
+    .map((key) => [key, typeof env[key] === 'string' ? env[key] : ''])
+    .filter(([, value]) => value.length > 0);
+  return entries.length ? entries : null;
+}
+
 function usageConfigFingerprint(config = {}) {
-  return JSON.stringify(USAGE_CONFIG_FINGERPRINT_KEYS.map((key) => [key, config?.[key] ?? null]));
+  const base = USAGE_CONFIG_FINGERPRINT_KEYS.map((key) => [key, config?.[key] ?? null]);
+  const proxy = proxyEnvFingerprint(config?.proxyEnv);
+  if (proxy) base.push(['proxyEnv', proxy]);
+  return JSON.stringify(base);
 }
 
 function normalizeAllTimeSince(value, fallback = DEFAULT_ALL_TIME_SINCE) {
@@ -123,6 +138,7 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     intervalRequiresActivity: Boolean(context.intervalRequiresActivity),
     watchDebounceMs: Number(context.watchDebounceMs || 1500),
     wslScanEnabled: settings.wslScanEnabled === true,
+    ...(context.proxyEnv ? { proxyEnv: context.proxyEnv } : {}),
     onError: context.onError,
     logger: context.logger
   };

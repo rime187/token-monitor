@@ -1164,3 +1164,36 @@ test('probe skips the prepaid request when plan info denies a sand unified flag'
   assert.equal(result.usage.prepaid, null);
   assert.ok(!calls.includes('/api/dashboard/get-user-prepaid-billing'));
 });
+
+test('probe uses injected fetch transport and omits cross-origin Referer on api2.cursor.sh', async () => {
+  const seen = [];
+  const result = await probe(UNIFIED_SESSION, {
+    fetch: async (url, init) => {
+      const parsed = new URL(url);
+      seen.push({ origin: parsed.origin, path: parsed.pathname, headers: init.headers, credentials: init.credentials, cache: init.cache });
+      const payloads = {
+        '/api/auth/me': { email: 'a@b.com', sub: 'user_live' },
+        '/api/usage-summary': { individualUsage: { plan: { totalPercentUsed: 0 } } },
+        '/api/dashboard/get-plan-info': { isMerged: true, planInfo: { includedUsagePeriod: 'INCLUDED_USAGE_PERIOD_WEEKLY' } },
+        '/api/dashboard/get-sand-usage-status': { isUnified: true, usagePercent: 12 },
+        '/api/dashboard/get-user-prepaid-billing': { availableCents: '500' },
+        '/api/usage': {},
+        [PERIOD_USAGE_PATH]: { planUsage: { totalPercentUsed: 25 } }
+      };
+      return Response.json(payloads[parsed.pathname] || {});
+    }
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.usage.planPercent, 25);
+  assert.ok(seen.length >= 6);
+  for (const call of seen) {
+    assert.equal(call.credentials, 'omit');
+    assert.equal(call.cache, 'no-store');
+    if (call.origin === 'https://cursor.com') {
+      assert.equal(call.headers.Referer, 'https://cursor.com/dashboard');
+    } else {
+      assert.equal(call.headers.Referer, undefined, 'cross-origin api2.cursor.sh must omit Referer path under Chromium');
+      assert.equal(call.headers.Authorization, 'Bearer aa.bb.cc');
+    }
+  }
+});

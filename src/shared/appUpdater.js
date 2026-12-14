@@ -1,6 +1,8 @@
 'use strict';
 
 const semver = require('semver');
+const { createOutboundFetch } = require('./outboundFetch');
+const { withWindowsSystemProxyEnv } = require('./windowsSystemProxy');
 
 const GITHUB_REPO = 'Javis603/token-monitor';
 const RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
@@ -667,11 +669,14 @@ async function withTimeout(ms, task) {
   }
 }
 
-async function checkLatestRelease(currentVersion) {
+async function checkLatestRelease(currentVersion, options = {}) {
   const checkedAt = new Date().toISOString();
+  const fetchFn = typeof options?.fetchImpl === 'function'
+    ? options.fetchImpl
+    : createOutboundFetch(withWindowsSystemProxyEnv(options?.env || process.env));
   try {
     const payload = await withTimeout(REQUEST_TIMEOUT_MS, async (signal) => {
-      const response = await fetch(RELEASES_LATEST_URL, {
+      const response = await fetchFn(RELEASES_LATEST_URL, {
         signal,
         headers: {
           // GitHub's public web route returns release JSON through content negotiation.

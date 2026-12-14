@@ -101,14 +101,16 @@ test('a resolved proxy becomes a dispatcher on the request', async () => {
 });
 
 test('a proxy undici cannot speak fails closed instead of going direct', async () => {
-  let fetched = false;
-  const fetch = createMimoExchangeFetch({
-    env: {},
-    session: { resolveProxy: async () => 'SOCKS5 127.0.0.1:1080' },
-    fetch: async () => { fetched = true; return { status: 200 }; }
-  });
-  await assert.rejects(fetch('https://platform.xiaomimimo.com/api/v1/balance', {}), /cannot use the resolved proxy/u);
-  assert.equal(fetched, false, 'a configured proxy is never silently skipped');
+  for (const resolved of ['SOCKS5 127.0.0.1:1080', 'SOCKS5 127.0.0.1:1080; DIRECT']) {
+    let fetched = false;
+    const fetch = createMimoExchangeFetch({
+      env: {},
+      session: { resolveProxy: async () => resolved },
+      fetch: async () => { fetched = true; return { status: 200 }; }
+    });
+    await assert.rejects(fetch('https://platform.xiaomimimo.com/api/v1/balance', {}), /cannot use the resolved proxy/u);
+    assert.equal(fetched, false, `a configured proxy (${resolved}) must never silently fall open to DIRECT`);
+  }
 });
 
 test('a failed PAC proxy advances to Chromium’s direct fallback', async () => {

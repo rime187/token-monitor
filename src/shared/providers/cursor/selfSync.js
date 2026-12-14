@@ -42,6 +42,7 @@ function createCursorSelfSync({ selfSyncThrottle }) {
             signal: options.signal,
             timeoutMs: options.timeoutMs ?? (options.explicit === true
               ? cursorAuth.CURSOR_EXPLICIT_SYNC_TIMEOUT_MS : cursorAuth.CURSOR_BACKGROUND_SYNC_TIMEOUT_MS),
+            ...(typeof options.tokscaleCommand === 'function' ? { tokscaleCommand: options.tokscaleCommand } : {}),
             terminationOptions: options.terminationOptions,
             onTerminationUnconfirmed: options.onTerminationUnconfirmed
           });

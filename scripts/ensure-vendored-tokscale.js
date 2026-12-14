@@ -8,6 +8,8 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
+const { createOutboundFetch } = require('../src/shared/outboundFetch');
+const { withWindowsSystemProxyEnv } = require('../src/shared/windowsSystemProxy');
 const {
   loadManifest,
   manifestMode,
@@ -20,12 +22,15 @@ const {
 const MAX_BYTES = 50 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 60 * 1000;
 
-async function downloadAsset(manifest, entry, fetchImpl = fetch) {
+async function downloadAsset(manifest, entry, fetchImpl) {
+  const fetchFn = typeof fetchImpl === 'function'
+    ? fetchImpl
+    : createOutboundFetch(withWindowsSystemProxyEnv(process.env));
   const url = `https://github.com/${manifest.releaseRepo}/releases/download/${manifest.releaseTag}/${entry.asset}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(url, { signal: controller.signal, redirect: 'follow' });
+    const response = await fetchFn(url, { signal: controller.signal, redirect: 'follow' });
     if (!response.ok) throw new Error(`Download failed: ${response.status} ${url}`);
     const contentLength = Number(response.headers.get('content-length') || 0);
     if (contentLength > MAX_BYTES) throw new Error(`Asset too large: ${contentLength} bytes`);

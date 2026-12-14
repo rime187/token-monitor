@@ -7,6 +7,7 @@ const { sharedDataDir } = require('../../config');
 const { externalAgentActive } = require('../../usage/agentPid');
 const { Agent, EnvHttpProxyAgent, WebSocket } = require('undici');
 const { resolveProxyConfig } = require('../../outboundFetch');
+const { withWindowsSystemProxyEnv } = require('../../windowsSystemProxy');
 const { appVersion } = require('../../appVersion');
 const { codexOAuthRequestContext, hashAccountKey } = require('./auth');
 const { codexHomeDir } = require('./sessionMetadata');
@@ -33,7 +34,7 @@ function createLocalUsageSource(options = {}, deps = {}) {
   const shouldYield = deps.shouldYield || (() => !isAgent && store.agentObserverRequested()
     && externalAgentActive(path.join(sharedDataDir(options), 'agent.pid')));
   const makeSocket = deps.makeSocket || ((context) => {
-    const proxy = resolveProxyConfig(env);
+    const proxy = resolveProxyConfig(withWindowsSystemProxyEnv(env));
     const dispatcher = proxy.httpProxy || proxy.httpsProxy
       ? new EnvHttpProxyAgent(proxy) : new Agent({ connect: { timeout: 15000 } });
     const socket = new WebSocket(APP_SERVER_URL, {

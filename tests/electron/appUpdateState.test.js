@@ -39,7 +39,8 @@ test('background failures preserve the last visible update-check error', () => {
 
 test('packaged update checks use electron-updater while source runs use the public fallback', () => {
   const check = sourceBetween('async function checkAppUpdateProvider', 'function deriveAppUpdateState');
-  assert.match(check, /if \(!app\.isPackaged\) return checkLatestRelease\(app\.getVersion\(\)\)/);
+  assert.match(check, /if \(!app\.isPackaged\) return checkLatestRelease\(app\.getVersion\(\), \{ fetchImpl: electronLimitsFetch\(\) \}\)/);
+  assert.match(check, /await sessionProxy\.ensureReady\(\)/);
   assert.match(check, /configureNativeAppUpdater\(\)/);
   assert.match(check, /await autoUpdater\.checkForUpdates\(\)/);
   assert.match(check, /providerUpdateCheckAvailability\(result, app\.getVersion\(\)\)/);

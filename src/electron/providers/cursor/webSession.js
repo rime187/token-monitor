@@ -2,6 +2,7 @@
 'use strict';
 
 const { createSessionProxyApplier } = require('../../networkProxy');
+const { hardenElectronSession } = require('../../privacyHardening');
 const { createCursorDashboardPage } = require('./dashboardPage');
 
 const PARTITION = 'persist:cursor-dashboard';
@@ -40,8 +41,7 @@ function createCursorWebSession({ fromPartition, BrowserWindow, WebContentsView,
   function getSession() {
     if (!browserSession) {
       browserSession = fromPartition(PARTITION);
-      browserSession.setPermissionRequestHandler((_contents, _permission, respond) => respond(false));
-      browserSession.setPermissionCheckHandler(() => false);
+      hardenElectronSession(browserSession);
       browserSession.on('will-download', (event) => event.preventDefault());
     }
     return browserSession;
@@ -49,7 +49,7 @@ function createCursorWebSession({ fromPartition, BrowserWindow, WebContentsView,
 
   const proxy = createSessionProxyApplier({ getSession, getConfig: getProxyConfig });
   const page = createCursorDashboardPage(() => new WebContentsView({
-    webPreferences: { session: getSession(), sandbox: true, contextIsolation: true, nodeIntegration: false }
+    webPreferences: { session: getSession(), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, webviewTag: false }
   }));
 
   /** @param {string} input @param {RequestInit} [init] */
@@ -73,7 +73,7 @@ function createCursorWebSession({ fromPartition, BrowserWindow, WebContentsView,
 
   async function openSignIn() {
     await proxy.ensureReady();
-    const prefs = { session: getSession(), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false };
+    const prefs = { session: getSession(), sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, spellcheck: false };
     const win = new BrowserWindow({ width: 840, height: 760, autoHideMenuBar: true, webPreferences: prefs });
     loginWindow = win;
     /** @type {Set<Electron.BrowserWindow>} */

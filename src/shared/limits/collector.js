@@ -2,6 +2,8 @@
 
 const { LIMIT_PROVIDER_IDS } = require('./providers');
 const { LIMIT_PROVIDER_FETCHERS, limitProviderEntry } = require('./registry');
+const { createOutboundFetch } = require('../outboundFetch');
+const { withWindowsSystemProxyEnv } = require('../windowsSystemProxy');
 const {
   DEFAULT_LIMITS_REFRESH_MS,
   normalizeLimitProvider,
@@ -196,7 +198,7 @@ function resolveProviderFetch(provider, deps = {}) {
   const entry = limitProviderEntry(provider);
   if (entry?.fetchDep && typeof deps[entry.fetchDep] === 'function') return deps[entry.fetchDep];
   if (entry?.resolveFetch) return entry.resolveFetch(deps);
-  return fetch;
+  return createOutboundFetch(withWindowsSystemProxyEnv(deps.env || process.env), deps);
 }
 
 async function probeLimitProvider(provider, options = {}, context = {}, deps = {}) {

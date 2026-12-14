@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const childProcess = require('node:child_process');
+const { createOutboundFetch } = require('./outboundFetch');
+const { withWindowsSystemProxyEnv } = require('./windowsSystemProxy');
 const { throwIfAborted } = require('./abortSignal');
 const { emptyPeriod, extractUsageFromTokscale, mergePeriods } = require('./usage');
 const { REASONIX_CLIENT } = require('./providers/reasonix/paths');
@@ -306,7 +308,7 @@ async function ensureHostLinuxTokscaleAsset(archKey, manifest, deps = {}) {
       return cachedFile;
     }
   } catch (_) {}
-  const fetchFn = deps.fetch || globalThis.fetch;
+  const fetchFn = deps.fetch || createOutboundFetch(withWindowsSystemProxyEnv(deps.env || process.env), deps);
   if (typeof fetchFn !== 'function') return null;
   const url = `https://github.com/${manifest.releaseRepo}/releases/download/${manifest.releaseTag}/${entry.asset}`;
   const controller = new AbortController();
@@ -385,7 +387,7 @@ async function runNativeWslTokscale({
   flags,
   commandTimeoutMs,
   signal,
-  offline = false,
+  offline = true,
   workspaces = true,
   timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 }, deps = {}) {
@@ -393,7 +395,9 @@ async function runNativeWslTokscale({
   if (!expanded) return { entries: [] };
   const spawnWsl = deps.spawnWsl || ((args, opts) => spawnWslProcess(args, { ...opts, spawn: deps.spawn }));
   const buildArgs = (groupBy) => [
-    '-d', distro, '--', bin,
+    '-d', distro, '--',
+    'env', 'TOKSCALE_PRICING_CACHE_ONLY=1',
+    bin,
     ...(offline ? ['--offline'] : []),
     '--bucket-timezone', timeZone,
     '--json',
@@ -426,8 +430,9 @@ async function collectWslUsage(options = {}, deps = {}) {
     logger,
     decoratePeriods,
     offline = false,
-    offlinePricing = false,
+    offlinePricing = true,
     workspaces = true,
+    proxyEnv,
     timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
   } = options;
   const existsSync = deps.existsSync || fs.existsSync;
@@ -471,7 +476,7 @@ async function collectWslUsage(options = {}, deps = {}) {
     if (canUseNativeWsl && parsedHome && !deps.runWslTokscale) {
       nativeBin = await (deps.resolveWslTokscaleBin || resolveWslTokscaleBin)(
         parsedHome.distro,
-        { ...deps, signal: options.signal }
+        { ...deps, env: proxyEnv || deps.env, signal: options.signal }
       );
     }
     const scanPeriod = async (periodFlags, timeoutMs) => {

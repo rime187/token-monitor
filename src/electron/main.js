@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { contentSecurityPolicyForRequest } = require('./contentSecurityPolicy');
+const { applyElectronPrivacySwitches, applyElectronRuntimePrivacyHardening } = require('./privacyHardening');
 const { initializeHubProfiles, hubProfilesForRenderer, prepareHubProfilePatch } = require('./hubProfiles');
 const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, screen, session, shell, systemPreferences } = require('electron');
 
@@ -14,6 +15,9 @@ const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, dialog, glob
 // work already runs in the usage worker, so the shared main thread carries UI
 // only. A renderer crash now takes every window down instead of one surface.
 app.commandLine.appendSwitch('process-per-site');
+// Eliminate Chromium-level IP/DNS leaks (WebRTC non-proxied UDP, AsyncDns/DoH
+// probes, DNS prefetch, MediaRouter mDNS, background networking & pings).
+applyElectronPrivacySwitches(app.commandLine);
 
 const { createRetainedWindow, captureRetainedWindowState, restoreRetainedWindowState } = require('./retainedWindow');
 const { autoUpdater } = require('electron-updater');
@@ -64,7 +68,8 @@ const {
   normalizeProxyUrl,
   outboundRouteForSettings,
   proxyUrlError,
-  sessionProxyConfig
+  sessionProxyConfig,
+  subprocessProxyEnv
 } = require('./networkProxy');
 const {
   expandedBoundsForCollapse,
@@ -112,7 +117,7 @@ function networkProxyRoute() {
 // Electron's own default; clearing it restores that default.
 const sessionProxy = createSessionProxyApplier({
   getSession: () => session.defaultSession,
-  getConfig: () => sessionProxyConfig(settings || {}),
+  getConfig: () => sessionProxyConfig(settings || {}, process.env),
   log: (message) => console.log(message)
 });
 
@@ -134,7 +139,13 @@ function ensureMimoExchangeFetch() {
 // global fetch refuses to save an account on exactly the machines this
 // transport exists for.
 function electronProviderDeps(deps = {}) {
-  return { ...deps, fetch: electronLimitsFetch(), mimoExchangeFetch: ensureMimoExchangeFetch(), museWebFetch: ensureMimoExchangeFetch() };
+  return {
+    ...deps,
+    get env() { return deps.env || subprocessProxyEnv(settings || {}, process.env); },
+    fetch: electronLimitsFetch(),
+    mimoExchangeFetch: ensureMimoExchangeFetch(),
+    museWebFetch: ensureMimoExchangeFetch()
+  };
 }
 const {
   DEFAULT_CLIENTS,
@@ -273,7 +284,7 @@ const cursorWeb = createCursorWebSession({
   BrowserWindow,
   WebContentsView,
   readIdentity: (...args) => cursorProbe.readCursorWebIdentity(...args),
-  getProxyConfig: () => sessionProxyConfig(settings || {})
+  getProxyConfig: () => sessionProxyConfig(settings || {}, process.env)
 });
 const { stepfunToken } = require('../shared/providers/stepfun/limits');
 const opencodeWeb = require('../shared/providers/opencode/web');
@@ -952,6 +963,7 @@ function electronUsageConfig(errorPrefix) {
     watchTriggersCollection: collectorWatchTriggersCollection(),
     intervalRequiresActivity: collectorIntervalRequiresActivity(),
     watchDebounceMs: 1500,
+    proxyEnv: subprocessProxyEnv(settings || {}, process.env),
     dailyHistoryArchiveWriteEnabled: () => !isExternalAgentActive(),
     onError: (error, reason) => console.log(`[${errorPrefix}] ${reason}: ${error.message}`),
     logger: (message) => console.log(`[${errorPrefix}] ${message}`)
@@ -964,7 +976,7 @@ function electronLimitsConfig() {
   const workbuddyDesktopSessionSupported = isSupportedWorkbuddyLocalAppPlatform();
   const workbuddyDesktopSessionEnabled = workbuddyEnabled && workbuddyDesktopSessionSupported;
   return limitsConfigFromSettings(settings, {
-    env: process.env,
+    env: subprocessProxyEnv(settings || {}, process.env),
     workbuddyDesktopSessionOnly: true,
     workbuddyDesktopSessionSupported,
     workbuddyDesktopSessionEnabled,
@@ -1079,6 +1091,7 @@ function credentialProbeDeps(renewed = {}) {
 
 function electronLimitsDeps() {
   return {
+    get env() { return subprocessProxyEnv(settings || {}, process.env); },
     getCursorWebAccount: () => settings?.cursorWebAccount,
     cursorWebFetch: cursorWeb.fetch,
     fetch: electronLimitsFetch(),
@@ -3753,7 +3766,7 @@ function getHubInfo() {
 async function getHubBuildStatus() {
   if (settings?.hubMode !== 'client') return { status: 'notConfigured', runtime: '', hubUrl: '' };
   const hubUrl = String(settings.hubUrl || '').trim();
-  return probeHubBuild(hubUrl);
+  return probeHubBuild(hubUrl, { fetchImpl: electronLimitsFetch() });
 }
 
 async function startEmbeddedHub() {
@@ -3820,7 +3833,7 @@ async function deleteDeviceFromHub(deviceId) {
   const { url: hubUrl, secret } = effectiveHubConfig();
   if (!hubUrl) return;
   const base = hubUrl.replace(/\/$/, '');
-  const response = await fetch(`${base}/api/devices/${encodeURIComponent(deviceId)}`, {
+  const response = await electronLimitsFetch()(`${base}/api/devices/${encodeURIComponent(deviceId)}`, {
     method: 'DELETE',
     headers: secret ? { authorization: `Bearer ${secret}` } : {}
   });
@@ -3886,7 +3899,8 @@ async function postToHub(summary) {
     || syncOptions.identity !== getSyncContentRuntime().status().identity
     || !sameDestination(uploadContext, syncContentContext())
     || summary.deviceId !== syncContentContext().deviceId) throw new Error('hub_changed');
-  const fetchForUpload = (target, options) => fetch(target, { ...options, redirect: 'error',
+  const hubFetch = electronLimitsFetch();
+  const fetchForUpload = (target, options) => hubFetch(target, { ...options, redirect: 'error',
     signal: AbortSignal.any([syncOptions.signal, AbortSignal.timeout(15_000)]) });
   const { response } = await postSyncPayload(fetchForUpload, url, {
     syncSessionTitles: syncOptions.syncSessionTitles,
@@ -3967,7 +3981,7 @@ function getSyncContentRuntime() {
             body: error.current || null };
         }
       }
-      const response = await fetch(`${context.url.replace(/\/$/, '')}${pathname}`, {
+      const response = await electronLimitsFetch()(`${context.url.replace(/\/$/, '')}${pathname}`, {
         method, redirect: 'error',
         headers: { 'content-type': 'application/json', ...(context.secret ? { authorization: `Bearer ${context.secret}` } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -4145,7 +4159,7 @@ async function fetchSharedSubscriptions() {
   // lane open for the rest of the session, and every later read and save for that
   // hub behind it. fetch() has no deadline of its own, so it gets the same 15s
   // the other hub requests use.
-  const response = await fetch(endpoint.url, { headers: endpoint.headers, signal: AbortSignal.timeout(15_000) });
+  const response = await electronLimitsFetch()(endpoint.url, { headers: endpoint.headers, signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
   return response.json();
 }
@@ -4200,7 +4214,7 @@ async function writeSharedSubscriptionsNow(list, hub, baseUpdatedAt) {
   }
   const endpoint = subscriptionsEndpoint();
   if (!endpoint) throw new Error('hub not configured');
-  const response = await fetch(endpoint.url, {
+  const response = await electronLimitsFetch()(endpoint.url, {
     method: 'PUT',
     headers: { 'content-type': 'application/json', ...endpoint.headers },
     body: JSON.stringify({ subscriptions: list, baseUpdatedAt }),
@@ -5022,6 +5036,7 @@ function historyResolverOptions() {
   return {
     aggregateHistory,
     embeddedHub,
+    fetchImpl: electronLimitsFetch(),
     historyEnabled: settings?.historyEnabled !== false,
     hubMode: settings?.hubMode,
     hubUrl,
@@ -5317,9 +5332,12 @@ function applyEffectiveRates() {
 
 async function refreshExchangeRates({ force = false } = {}) {
   if (rateCache === null) rateCache = readRateCache();
-  if (force || isCacheStale(rateCache)) {
+  // Skip background exchange-rate requests when USD (rate 1.0) is active so
+  // local-only installs do not phone home to public CDNs unnecessarily.
+  const needsRemoteRates = force || normalizeCurrency(settings?.currency) !== 'USD';
+  if (needsRemoteRates && (force || isCacheStale(rateCache))) {
     try {
-      const result = await fetchRates();
+      const result = await fetchRates({ fetchImpl: electronLimitsFetch() });
       rateCache = { rates: result.rates, date: result.date, source: result.source, fetchedAt: Date.now() };
       writeRateCache(rateCache);
     } catch (_) { /* silent: keep last cache / built-in defaults */ }
@@ -5614,7 +5632,7 @@ async function startStatsStream(options = {}) {
   controller.signal.addEventListener('abort', () => clearTimeout(activityTimer), { once: true });
   try {
     armActivityTimeout(15_000);
-    const response = await fetch(url, {
+    const response = await electronLimitsFetch()(url, {
       headers: {
         accept: 'text/event-stream',
         [HUB_STREAM_HEADER]: HUB_STREAM_VERSION,
@@ -7326,7 +7344,7 @@ async function fetchStats(options = {}) {
     }
   }
   const url = `${hubUrl.replace(/\/$/, '')}/api/stats`;
-  const response = await fetch(url, { headers: secret ? { authorization: `Bearer ${secret}` } : {} });
+  const response = await electronLimitsFetch()(url, { headers: secret ? { authorization: `Bearer ${secret}` } : {} });
   if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
   const stats = await response.json();
   if (!hubModeRequestIsCurrent(requestGeneration, 'client', requestHubIdentity)) {
@@ -7484,8 +7502,9 @@ function configureNativeAppUpdater() {
 }
 
 async function checkAppUpdateProvider() {
-  if (!app.isPackaged) return checkLatestRelease(app.getVersion());
+  if (!app.isPackaged) return checkLatestRelease(app.getVersion(), { fetchImpl: electronLimitsFetch() });
   const checkedAt = new Date().toISOString();
+  await sessionProxy.ensureReady();
   configureNativeAppUpdater();
   const result = await autoUpdater.checkForUpdates();
   const availability = providerUpdateCheckAvailability(result, app.getVersion());
@@ -7732,6 +7751,7 @@ async function downloadAndPrepareAppUpdate() {
   appUpdateNativeBusy = true;
   setNativeAppUpdateState({ phase: 'checking', progress: null, error: null });
   try {
+    await sessionProxy.ensureReady();
     const result = await autoUpdater.checkForUpdates();
     const availability = providerUpdateCheckAvailability(result, app.getVersion());
     if (!availability.valid) throw new Error('Update metadata missing or invalid');
@@ -7749,6 +7769,7 @@ async function downloadAndPrepareAppUpdate() {
     }
     restoreDismissedAppUpdate(version);
     setNativeAppUpdateState({ phase: 'downloading', version, progress: 0, error: null });
+    await sessionProxy.ensureReady();
     await autoUpdater.downloadUpdate();
   } catch (error) {
     appUpdateNativeBusy = false;
@@ -7911,7 +7932,9 @@ function createWindow(boundsOverride, options = {}) {
       preload: path.join(__dirname, 'preload.js'),
       zoomFactor: clampZoom(settings.zoomFactor),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      spellcheck: false,
+      webviewTag: false
     }
   };
   const win = process.platform === 'win32'
@@ -8133,7 +8156,9 @@ function createDashboardWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      spellcheck: false,
+      webviewTag: false
     }
   };
   const win = new BrowserWindow(windowOptions);
@@ -8223,7 +8248,7 @@ async function cursorStatusValue({ discover = false } = {}) {
   const listedAccounts = await Promise.all(accounts.map(async (account) => {
     const web = account === webAccount;
     const probeResult = web ? await cursorProbe.probeCursorWebAccount(account, cursorWeb.fetch)
-      : await cursorProbe.probe(account.sessionToken);
+      : await cursorProbe.probe(account.sessionToken, electronProviderDeps());
     const expired = !probeResult.ok && probeResult.error?.kind === 'unauthorized';
     // Desktop-detected accounts follow the desktop sign-in; manual ones stay
     // until removed. Hidden accounts keep their credentials and usage history.
@@ -8262,6 +8287,7 @@ async function cursorStatusValue({ discover = false } = {}) {
 registerPluginScheme(protocol);
 
 app.whenReady().then(() => {
+  applyElectronRuntimePrivacyHardening(app, session);
   if (process.platform === 'darwin' && app.dock) app.dock.setIcon(APP_ICON_PATH);
   ensureSettingsLoaded();
   powerMonitor.on('lock-screen', () => notchController?.setLocked(true));
@@ -8777,6 +8803,10 @@ app.whenReady().then(() => {
     // previous route; ask again over the new one instead of waiting out each
     // provider's interval.
     const proxySettingChanged = JSON.stringify([settings.proxyUrl || '', settings.noProxy || '']) !== previousProxyKey;
+    if (proxySettingChanged) {
+      deviceRuntimeHandle?.reconfigureLimits(electronLimitsConfig());
+      applyUsageRuntimeForMode();
+    }
     void sessionProxy.apply().then((sessionChanged) => {
       if (proxySettingChanged || sessionChanged) return queueLimitInvalidation({ all: true }, 'settings-change');
       return null;
@@ -9232,7 +9262,7 @@ app.whenReady().then(() => {
     const token = normalizeManualCookie(raw);
     if (!token) return { ok: false, error: 'Empty or malformed token' };
     try {
-      const probeResult = await cursorProbe.probe(token);
+      const probeResult = await cursorProbe.probe(token, electronProviderDeps());
       if (!probeResult.ok) return { ok: false, error: probeResult.error?.message || 'Cursor rejected the token' };
       const accountId = await cursorAuth.runCursorLogin(token);
       const disabled = normalizeCursorDisabledAccountIds(settings.cursorDisabledAccountIds)
@@ -10156,7 +10186,7 @@ app.whenReady().then(() => {
       }, {
         openExternal: (url) => shell.openExternal(url),
         copyToClipboard: (text) => clipboard.writeText(String(text || '')),
-        fetch
+        fetch: electronLimitsFetch()
       });
       if (copilotLoginController !== controller) {
         return { ok: false, error: copilotLoginErrorMessage({ status: 'cancelled' }), flowId };

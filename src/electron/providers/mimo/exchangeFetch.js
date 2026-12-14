@@ -49,13 +49,20 @@ function createMimoExchangeFetch({
     }
     const routes = parseProxyResolveResults(await session.resolveProxy(String(url), { signal: init.signal }));
     let lastError = null;
+    let sawUnsupportedProxy = false;
     // One resolution per hop, deliberately: the proxy can differ per host under
     // a PAC script. Network failures advance through Chromium's ordered fallback
     // list; an HTTP response is the origin's answer and is returned immediately.
+    // Never fall open from an unsupported proxy scheme (such as SOCKS5) to DIRECT,
+    // which would bypass the user's proxy and leak real IP and local DNS.
     for (const route of routes) {
       if (route.kind === 'unsupported') {
+        sawUnsupportedProxy = true;
         lastError = new Error('MiMo exchange cannot use the resolved proxy');
         continue;
+      }
+      if (route.kind === 'direct' && sawUnsupportedProxy) {
+        break;
       }
       try {
         return await fetchImpl(url, route.proxyUrl ? { ...init, dispatcher: agentFor(route.proxyUrl) } : init);

@@ -1,6 +1,8 @@
 'use strict';
 
 const https = require('node:https');
+const { createOutboundFetch } = require('../../outboundFetch');
+const { withWindowsSystemProxyEnv } = require('../../windowsSystemProxy');
 const { abortError, runWithProbeDeadline } = require('../../probeDeadline');
 const { BROWSER_USER_AGENT } = require('../../browserUserAgent');
 
@@ -261,15 +263,82 @@ function dashboardRpc(url, sessionToken, opts, configuredTimeoutMs) {
   });
 }
 
-function requestJson(url, sessionToken, {
+function requestJsonViaFetch(url, sessionToken, {
   timeoutMs = 15000,
-  httpsLib = https,
+  fetch: injectedFetch,
+  env,
   signal,
   method = 'GET',
   headers = {},
   body = null,
   bearerToken = ''
 } = {}) {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  const parsed = new URL(url);
+  const fetchFn = typeof injectedFetch === 'function'
+    ? injectedFetch
+    : createOutboundFetch(withWindowsSystemProxyEnv(env || process.env));
+  const requestHeaders = {
+    ...DEFAULT_HEADERS,
+    ...headers,
+    ...(bearerToken
+      ? { Authorization: `Bearer ${bearerToken}` }
+      : { Cookie: `WorkosCursorSessionToken=${sessionToken}` })
+  };
+  // Chromium cancels cross-origin requests whose explicit Referer carries a path.
+  if (parsed.origin !== 'https://cursor.com' && !Object.hasOwn(headers, 'Referer')) {
+    delete requestHeaders.Referer;
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason || abortError(signal));
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`timeout after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  return Promise.resolve()
+    .then(async () => {
+      if (signal?.aborted) throw abortError(signal);
+      const response = await fetchFn(url, {
+        method,
+        headers: requestHeaders,
+        ...(body !== null && body !== undefined ? { body: String(body) } : {}),
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      if (response.status === 401 || response.status === 403) {
+        return { ok: false, error: { kind: 'unauthorized', message: `HTTP ${response.status}` } };
+      }
+      if (typeof response.status !== 'number' || response.status < 200 || response.status >= 300) {
+        return { ok: false, error: { kind: 'network', message: `HTTP ${response.status}` } };
+      }
+      try {
+        return { ok: true, json: await response.json() };
+      } catch (err) {
+        return { ok: false, error: { kind: 'parse', message: err.message } };
+      }
+    })
+    .catch((err) => ({ ok: false, error: { kind: 'network', message: err?.message || String(err) } }))
+    .finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+    });
+}
+
+function requestJson(url, sessionToken, opts = {}) {
+  if (!opts.httpsLib) {
+    return requestJsonViaFetch(url, sessionToken, opts);
+  }
+  const {
+    timeoutMs = 15000,
+    httpsLib = https,
+    signal,
+    method = 'GET',
+    headers = {},
+    body = null,
+    bearerToken = ''
+  } = opts;
   if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise((resolve) => {
     const parsed = new URL(url);

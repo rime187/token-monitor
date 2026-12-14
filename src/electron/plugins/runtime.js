@@ -25,6 +25,7 @@ const { translate } = require('../renderer/i18n');
 const { placementPatch, placementsFor, summaryBitmapRefs } = require('./placementSettings');
 const { trayLayoutPluginRefs } = require('../../shared/trayLayout');
 const { createElectronNetFetch } = require('../limits/fetch');
+const { hardenElectronSession } = require('../privacyHardening');
 const { createOutboundFetch, resolveProxyConfig } = require('../../shared/outboundFetch');
 
 const NET_PARTITION = 'tm-plugin-net';
@@ -127,7 +128,14 @@ function createPluginRuntime({
   const proxy = resolveProxyConfig(env);
   const netFetch = proxy.httpProxy || proxy.httpsProxy
     ? createOutboundFetch(env)
-    : createElectronNetFetch({ fetch: (input, init) => session.fromPartition(NET_PARTITION, { cache: false }).fetch(input, init) });
+    : createElectronNetFetch({
+      fetch: (input, init) => {
+        const netSession = session.fromPartition(NET_PARTITION, { cache: false });
+        hardenElectronSession(netSession);
+        return netSession.fetch(input, init);
+      }
+    });
+  const catalogFetch = fetchImpl || netFetch;
 
   const auth = id => () => ({ pluginId: id, active: manager.active(id) });
   async function hostCall(id, method, args, owner = id) {
@@ -204,7 +212,7 @@ function createPluginRuntime({
     dataDir: path.join(userDataDir, 'plugin-data'), settingsDir: path.join(userDataDir, 'plugin-settings'), credentialsDir: path.join(userDataDir, 'plugin-credentials'), manager, getSettings, saveSettings: persistManagementSettings, getLocale, placementContext });
   try { managed.recover(); }
   catch (error) { log(`[plugins] Plugin management unavailable: ${error.message}`); }
-  const catalog = createPluginCatalog({ nativeImage: electron.nativeImage, manager, managed, getLocale, root: path.join(userDataDir, 'plugin-catalogs'), fetchImpl: netFetch, maintainerSources, officialSources });
+  const catalog = createPluginCatalog({ nativeImage: electron.nativeImage, manager, managed, getLocale, root: path.join(userDataDir, 'plugin-catalogs'), fetchImpl: catalogFetch, maintainerSources, officialSources });
   const updates = createPluginUpdates({ root: path.join(userDataDir, 'plugin-catalogs'), catalog, manager, managed,
     enabled: () => !disposed && !safeMode && getSettings().pluginsEnabled !== false, log,
     apply: (preview, check) => managed.install(preview.token, {
@@ -876,8 +884,11 @@ function createPluginRuntime({
       started = true;
       registerIpc();
       // Discover after initial local loading; network work does not block startup.
+      // When plugins are disabled, avoid unsolicited background catalog fetches.
       return manager.reload().then(result => {
-        void refreshCatalog().catch(error => log(`[plugins] Catalog refresh failed: ${error.message}`));
+        if (getSettings()?.pluginsEnabled !== false) {
+          void refreshCatalog().catch(error => log(`[plugins] Catalog refresh failed: ${error.message}`));
+        }
         return result;
       });
     },

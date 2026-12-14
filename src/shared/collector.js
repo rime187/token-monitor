@@ -7,6 +7,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { customPricingPath } = require('./tokscaleConfig');
 const { catalogRevision, createPricingCatalogRefresher } = require('./pricingCatalog');
+const { withWindowsSystemProxyEnv } = require('./windowsSystemProxy');
 const { senpiWatchSources } = require('./providers/senpi/paths');
 const { abortReason, throwIfAborted } = require('./abortSignal');
 const { readJson, sharedDataDir } = require('./config');
@@ -218,15 +219,19 @@ function tokscaleEnvWithBlanksDropped(env, platform = process.platform) {
 function tokscaleCommand(options = {}) {
   const resolved = resolvePlatformBinary();
   const useDirect = Boolean(resolved && resolved.source !== 'shim');
+  const baseEnv = options.env || withWindowsSystemProxyEnv(process.env);
   const customExtraDirs = tokscaleExtraDirsEnv(
     options.customScanPaths,
-    process.env.TOKSCALE_EXTRA_DIRS,
+    baseEnv.TOKSCALE_EXTRA_DIRS,
     { platform: options.platform || process.platform, home: options.homeDir }
   );
   const extraDirsEnv = customExtraDirs
-    ? { ...process.env, TOKSCALE_EXTRA_DIRS: customExtraDirs }
-    : process.env;
-  const env = tokscaleEnvWithBlanksDropped(extraDirsEnv, options.platform || process.platform);
+    ? { ...baseEnv, TOKSCALE_EXTRA_DIRS: customExtraDirs }
+    : baseEnv;
+  const cleanedEnv = tokscaleEnvWithBlanksDropped(extraDirsEnv, options.platform || process.platform);
+  const env = options.cacheOnlyPricing === false
+    ? cleanedEnv
+    : { ...cleanedEnv, TOKSCALE_PRICING_CACHE_ONLY: '1' };
   const command = useDirect
     ? { bin: resolved.path, prefixArgs: [], env }
     : { bin: process.execPath, prefixArgs: [TOKSCALE_BIN_JS], env: { ...env, ELECTRON_RUN_AS_NODE: '1' } };
@@ -398,7 +403,7 @@ async function forkOnlyClientsAccepted(command, options = {}, clients = FORK_ONL
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-tokscale-probe-'));
   try {
     await spawnTokscaleJson(
-      ['--json', '--client', clients.join(','), '--today', '--home', home, '--no-spinner'],
+      ['--offline', '--json', '--client', clients.join(','), '--today', '--home', home, '--no-spinner'],
       options.timeoutMs ?? TOKSCALE_CAPABILITY_PROBE_TIMEOUT_MS,
       command,
       undefined,
@@ -559,14 +564,15 @@ function runTokscale({
   onTerminationUnconfirmed,
   customScanPaths,
   homeDir,
-  offlinePricing = false,
+  proxyEnv,
+  offlinePricing = true,
   workspaces = true,
   offline = false,
   cursorLifecycleHeld = false,
   timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
 }) {
   throwIfAborted(signal);
-  const command = tokscaleCommand({ customScanPaths, homeDir });
+  const command = tokscaleCommand({ customScanPaths, homeDir, env: proxyEnv, cacheOnlyPricing: true });
   const requested = tokscaleClientFilter(clients);
   if (!requested) return Promise.resolve({ entries: [] });
   const clientFilter = applyKnownCapabilityFilter(requested, command.identity);
@@ -618,9 +624,9 @@ function runTokscale({
   ), signal, cursorLifecycleHeld || (offline && flags.includes('--home')));
 }
 
-function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir, offline = false, cursorLifecycleHeld = false, offlinePricing = false, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone }) {
+function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir, proxyEnv, offline = false, cursorLifecycleHeld = false, offlinePricing = true, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone }) {
   throwIfAborted(signal);
-  const command = tokscaleCommand({ customScanPaths, homeDir });
+  const command = tokscaleCommand({ customScanPaths, homeDir, env: proxyEnv, cacheOnlyPricing: true });
   const requested = tokscaleClientFilter(clients);
   if (!requested) return Promise.resolve({ contributions: [] });
   const clientFilter = applyKnownCapabilityFilter(requested, command.identity);
@@ -990,9 +996,10 @@ async function collectUsageOnce(options) {
   const runTokscaleScan = options.runTokscale || ((input) => runTokscale({
     ...input,
     workspaces: projectsEnabled,
-    offlinePricing: options.offlinePricing,
+    offlinePricing: options.offlinePricing ?? true,
     customScanPaths: options.customScanPaths,
     homeDir: options.homeDir,
+    proxyEnv: options.proxyEnv,
     terminationOptions: options.subprocessTerminationOptions,
     onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan')
   }));
@@ -1012,9 +1019,10 @@ async function collectUsageOnce(options) {
   };
   const runGraphScan = options.runGraph || ((input) => runTokscaleGraph({
     ...input,
-    offlinePricing: options.offlinePricing,
+    offlinePricing: options.offlinePricing ?? true,
     customScanPaths: options.customScanPaths,
     homeDir: options.homeDir,
+    proxyEnv: options.proxyEnv,
     terminationOptions: options.subprocessTerminationOptions,
     onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-graph')
   }));
@@ -1100,6 +1108,7 @@ async function collectUsageOnce(options) {
     const syncClients = cursorSnapshot ? withoutCursor(selectedSyncClients) : selectedSyncClients;
     await maybeSyncCursor(syncClients, options.logger, {
       syncCursorWebUsage: options.syncCursorWebUsage,
+      tokscaleCommand: () => tokscaleCommand({ env: options.proxyEnv || withWindowsSystemProxyEnv(process.env), cacheOnlyPricing: false }),
       minIntervalMs: selfSyncThrottle.minIntervalForTick(options, 'cursor'),
       explicit: selfSyncSelected(options.forceSelfSync, 'cursor'),
       signal: options.signal,
@@ -1266,7 +1275,8 @@ async function collectUsageOnce(options) {
       logger: options.logger,
       timeZone: periodWindows.timeZone,
       offline: Boolean(options.offline),
-      offlinePricing: Boolean(options.offlinePricing),
+      offlinePricing: options.offlinePricing !== false,
+      proxyEnv: options.proxyEnv || options.env,
       workspaces: projectsEnabled,
       decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
     };
@@ -2860,6 +2870,7 @@ function startCollector(options) {
     sync: (syncOptions) => maybeSyncCursor('cursor', log, {
       ...syncOptions,
       syncCursorWebUsage: options.syncCursorWebUsage,
+      tokscaleCommand: () => tokscaleCommand({ env: options.proxyEnv || withWindowsSystemProxyEnv(process.env), cacheOnlyPricing: false }),
       terminationOptions: options.subprocessTerminationOptions,
       onTerminationUnconfirmed: () => emitDiagnosticEvent({ subsystem: 'collector', code: 'subprocess-termination-unconfirmed', operation: 'cursor-sync' })
     }),
@@ -4060,10 +4071,10 @@ function startCollector(options) {
   // run independently of usage ticks, never once per model or source event.
   if (!options.runTokscale || options.refreshPricingCatalog) {
     pricingRefresher = createPricingCatalogRefresher({
-      env: tokscaleEnvWithBlanksDropped(process.env),
+      env: tokscaleEnvWithBlanksDropped(options.proxyEnv || withWindowsSystemProxyEnv(process.env)),
       refresh: options.refreshPricingCatalog || (() => spawnTokscaleJson(
         ['pricing', 'refresh', '--json', '--no-spinner'], 120_000,
-        tokscaleCommand(), runtimeSignal, {
+        tokscaleCommand({ env: options.proxyEnv || withWindowsSystemProxyEnv(process.env), cacheOnlyPricing: false }), runtimeSignal, {
           operation: 'tokscale pricing refresh',
           terminationOptions: options.subprocessTerminationOptions
         }
@@ -4086,6 +4097,7 @@ function startCollector(options) {
       && (options.env || process.env).TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'))) {
     codexLocalSource = createLocalUsageSource({
       ...sourceOptions,
+      env: options.proxyEnv || options.env || process.env,
       agentRuntime: options.agentRuntime,
       store: options.codexLocalUsageStore,
       onChange() {
