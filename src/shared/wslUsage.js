@@ -419,6 +419,109 @@ async function runNativeWslTokscale({
   return JSON.parse(stdout);
 }
 
+async function runNativeWslTokscaleGraph({
+  distro,
+  posixHome,
+  bin,
+  clients,
+  commandTimeoutMs,
+  signal,
+  offline = true,
+  timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+}, deps = {}) {
+  const expanded = expandWslTokscaleClients(clients);
+  if (!expanded) return { contributions: [] };
+  const spawnWsl = deps.spawnWsl || ((args, opts) => spawnWslProcess(args, { ...opts, spawn: deps.spawn }));
+  const args = [
+    '-d', distro, '--',
+    'env', 'TOKSCALE_PRICING_CACHE_ONLY=1',
+    bin,
+    ...(offline ? ['--offline'] : []),
+    'graph',
+    '--bucket-timezone', timeZone,
+    '--client', expanded,
+    '--no-spinner',
+    '--home', posixHome
+  ];
+  const stdout = await spawnWsl(args, { timeoutMs: commandTimeoutMs, signal });
+  return JSON.parse(stdout);
+}
+
+async function collectWslHistory(options = {}, deps = {}) {
+  const {
+    clients,
+    commandTimeoutMs,
+    runGraph,
+    logger,
+    offline = false,
+    offlinePricing = true,
+    proxyEnv,
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  } = options;
+  const graphs = [];
+  throwIfAborted(options.signal, 'WSL history scan aborted');
+  const clientsCsv = String(clients || '').split(',').map((c) => c.trim()).filter(Boolean)
+    .filter((client) => !WSL_EXCLUDED_CLIENTS.has(client))
+    .join(',');
+  if (clientsCsv.length === 0) return { graphs };
+  const canUseNativeWsl = Boolean(
+    deps.runWslTokscaleGraph
+    || deps.resolveWslTokscaleBin
+    || (!process.env.NODE_TEST_CONTEXT && options.preferNativeWslTokscale !== false)
+  );
+  if (typeof runGraph !== 'function' && !canUseNativeWsl) return { graphs };
+  for (const home of wslUsageHomes(deps)) {
+    throwIfAborted(options.signal, 'WSL history scan aborted');
+    const parsedHome = parseWslUncPath(home);
+    let nativeBin = null;
+    if (canUseNativeWsl && parsedHome && !deps.runWslTokscaleGraph) {
+      nativeBin = await (deps.resolveWslTokscaleBin || resolveWslTokscaleBin)(
+        parsedHome.distro,
+        { ...deps, env: proxyEnv || deps.env, signal: options.signal }
+      );
+    }
+    try {
+      let graph = null;
+      if (canUseNativeWsl && parsedHome && (deps.runWslTokscaleGraph || nativeBin)) {
+        try {
+          const runner = deps.runWslTokscaleGraph || runNativeWslTokscaleGraph;
+          graph = await runner({
+            distro: parsedHome.distro,
+            posixHome: parsedHome.posixPath,
+            bin: nativeBin,
+            clients: clientsCsv,
+            commandTimeoutMs,
+            signal: options.signal,
+            offline: offline || offlinePricing,
+            timeZone
+          }, deps);
+        } catch (nativeError) {
+          throwIfAborted(options.signal, 'WSL history scan aborted');
+          if (typeof runGraph !== 'function') throw nativeError;
+          if (typeof logger === 'function') {
+            logger(`native wsl tokscale graph failed for ${home}, falling back to host tokscale: ${nativeError.message}`);
+          }
+        }
+      }
+      if (!graph && typeof runGraph === 'function') {
+        graph = await runGraph({
+          clients: clientsCsv,
+          flags: ['--home', home],
+          timeZone,
+          commandTimeoutMs,
+          signal: options.signal
+        });
+      }
+      throwIfAborted(options.signal, 'WSL history scan aborted');
+      if (graph && typeof graph === 'object') graphs.push(graph);
+    } catch (error) {
+      throwIfAborted(options.signal, 'WSL history scan aborted');
+      if (typeof logger === 'function') logger(`wsl history scan failed for ${home}: ${error.message}`);
+    }
+  }
+  return { graphs };
+}
+
 async function collectWslUsage(options = {}, deps = {}) {
   const {
     clients,
@@ -538,6 +641,7 @@ async function collectWslUsage(options = {}, deps = {}) {
 module.exports = {
   WSL_DATA_MARKERS,
   MARKER_CLIENTS,
+  collectWslHistory,
   collectWslUsage,
   emptyWslBundle,
   expandWslTokscaleClients,
@@ -550,6 +654,7 @@ module.exports = {
   probeWslState,
   resolveWslTokscaleBin,
   runNativeWslTokscale,
+  runNativeWslTokscaleGraph,
   wslDistroHomes,
   wslUsageHomes,
   _clearWslTokscaleBinCache: () => wslTokscaleBinCache.clear()

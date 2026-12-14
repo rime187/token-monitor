@@ -35,7 +35,12 @@ const {
   normalizePeriod,
   UNATTRIBUTED_USAGE_CLIENT
 } = require('./usage');
-const { collectWslUsage: collectWslUsageImpl, emptyWslBundle, probeWslState: probeWslStateImpl } = require('./wslUsage');
+const {
+  collectWslHistory: collectWslHistoryImpl,
+  collectWslUsage: collectWslUsageImpl,
+  emptyWslBundle,
+  probeWslState: probeWslStateImpl
+} = require('./wslUsage');
 const { createWatcherHost } = require('./watcherHost');
 const { createSessionActivityScheduler } = require('./sessionActivityScheduler');
 const { activityWatchSources, activityClientsForPath, activityWatchIgnored } = require('./sessionActivityWatch');
@@ -624,14 +629,15 @@ function runTokscale({
   ), signal, cursorLifecycleHeld || (offline && flags.includes('--home')));
 }
 
-function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir, proxyEnv, offline = false, cursorLifecycleHeld = false, offlinePricing = true, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone }) {
+function runTokscaleGraph({ clients, flags = [], commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir, proxyEnv, offline = false, cursorLifecycleHeld = false, offlinePricing = true, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone }) {
   throwIfAborted(signal);
   const command = tokscaleCommand({ customScanPaths, homeDir, env: proxyEnv, cacheOnlyPricing: true });
   const requested = tokscaleClientFilter(clients);
   if (!requested) return Promise.resolve({ contributions: [] });
   const clientFilter = applyKnownCapabilityFilter(requested, command.identity);
   if (!clientFilter) return Promise.resolve({ contributions: [] });
-  const runArgs = (filter) => [...(offline || offlinePricing ? ['--offline'] : []), 'graph', '--bucket-timezone', timeZone, '--client', filter, '--no-spinner'];
+  const extraFlags = Array.isArray(flags) ? flags : [];
+  const runArgs = (filter) => [...(offline || offlinePricing ? ['--offline'] : []), 'graph', '--bucket-timezone', timeZone, '--client', filter, '--no-spinner', ...extraFlags];
   const subprocessOptions = {
     operation: 'tokscale graph',
     terminationOptions,
@@ -861,6 +867,7 @@ async function collectHistoryOnce(options) {
   let liveHistory = null;
   const rawGraphs = [];
   const runGraph = options.runGraph || runTokscaleGraph;
+  const collectWslHistory = options.collectWslHistory || collectWslHistoryImpl;
   const capDays = Number.isFinite(options.capDays) ? options.capDays : HISTORY_CAP_DAYS;
   const todayKey = options.todayKey || localTodayKey();
   if (clients) {
@@ -873,23 +880,59 @@ async function collectHistoryOnce(options) {
       });
       throwIfAborted(options.signal);
       rawGraphs.push(graphJson);
-      liveHistory = normalizeHistory(parseGraphResult(graphJson), { capDays, todayKey });
     } catch (error) {
       if (options.signal?.aborted) throw abortReason(options.signal);
       failureCode = 'history-graph-failed';
       if (typeof options.logger === 'function') options.logger(`tokscale graph failed: ${error.message}`);
     }
+    if (!failureCode && options.wslScanEnabled === true) {
+      try {
+        const wslHistory = await collectWslHistory({
+          clients,
+          timeZone: options.timeZone,
+          commandTimeoutMs: options.commandTimeoutMs || HISTORY_TIMEOUT_MS,
+          runGraph,
+          logger: options.logger,
+          offline: Boolean(options.offline),
+          offlinePricing: options.offlinePricing !== false,
+          proxyEnv: options.proxyEnv,
+          signal: options.signal
+        });
+        throwIfAborted(options.signal);
+        for (const wslGraph of wslHistory?.graphs || []) {
+          if (wslGraph && typeof wslGraph === 'object') rawGraphs.push(wslGraph);
+        }
+      } catch (error) {
+        if (options.signal?.aborted) throw abortReason(options.signal);
+        if (typeof options.logger === 'function') options.logger(`wsl history scan failed: ${error.message}`);
+      }
+    }
   }
   if (options.cursorGraph && !failureCode) {
     rawGraphs.push(options.cursorGraph);
+  }
+  if (rawGraphs.length > 0 && !failureCode) {
     const graphs = rawGraphs.map(parseGraphResult);
-    // Merge uncapped parsed days, then derive lifetime statistics once. Each
-    // graph's component summary remains scoped to its own client rows. Cursor
-    // events have no activity spans; preserve the native graph's time metrics.
-    liveHistory = normalizeHistory({
-      contributions: mergeDailyMaps(graphs.map(graph => ({ daily: graph.contributions }))),
-      ...(graphs[0]?.timeMetrics ? { timeMetrics: graphs[0].timeMetrics } : {})
-    }, { capDays, todayKey });
+    if (graphs.length === 1) {
+      liveHistory = normalizeHistory(graphs[0], { capDays, todayKey });
+    } else {
+      // Merge uncapped parsed days across host, WSL, and Cursor graphs, then
+      // derive lifetime statistics once. Each graph's component summary stays
+      // scoped to its own client rows.
+      const contributions = mergeDailyMaps(graphs.map(graph => ({ daily: graph.contributions })));
+      const baseTimeMetrics = graphs.map(graph => graph.timeMetrics).find(Boolean);
+      const summedActiveTimeMs = contributions.reduce((sum, day) => sum + (Number(day.activeTimeMs) || 0), 0);
+      const timeMetrics = baseTimeMetrics
+        ? {
+            ...baseTimeMetrics,
+            totalActiveTimeMs: Math.max(Number(baseTimeMetrics.totalActiveTimeMs) || 0, summedActiveTimeMs)
+          }
+        : null;
+      liveHistory = normalizeHistory({
+        contributions,
+        ...(timeMetrics ? { timeMetrics } : {})
+      }, { capDays, todayKey });
+    }
   }
   // Keep the supplemental ledger out of generic history retention too: a
   // retained maximum would survive when a native rollout replaces this thread.
@@ -1487,6 +1530,11 @@ async function collectUsageOnce(options) {
       timeZone: periodWindows.timeZone,
       todayKey: periodWindows.today.key,
       runGraph: runGraphFn,
+      wslScanEnabled: options.wslScanEnabled === true,
+      collectWslHistory: options.collectWslHistory,
+      offline: Boolean(options.offline),
+      offlinePricing: options.offlinePricing !== false,
+      proxyEnv: options.proxyEnv || options.env,
       signal: options.signal,
       dailyHistoryArchiveEnabled: options.dailyHistoryArchiveEnabled,
       dailyHistoryArchiveWriteEnabled: options.dailyHistoryArchiveWriteEnabled,
@@ -3395,11 +3443,14 @@ function startCollector(options) {
         anchor.todayT3Titles = captured.t3Titles;
         if (captured.nativeSessions) anchor.nativeSessions = captured.nativeSessions;
         if (captured.nativeProjects) anchor.nativeProjects = captured.nativeProjects;
+        let wslChanged = false;
         if (refreshWsl) {
+          wslChanged = JSON.stringify(wslAnchor) !== JSON.stringify(captured.wslBundle)
+            || JSON.stringify(wslStatusAnchor) !== JSON.stringify(captured.wslStatus || null);
           wslAnchor = captured.wslBundle;
           wslStatusAnchor = captured.wslStatus || null;
         }
-        if (titlesChanged || projectsChanged || sourcesChanged || identitiesUpgraded) persistAnchor(tickPricingRevision, tickSourceRevision);
+        if (titlesChanged || projectsChanged || sourcesChanged || identitiesUpgraded || wslChanged) persistAnchor(tickPricingRevision, tickSourceRevision);
       }
       const transformedSummary = await onUpdate?.(summary, reason);
       if (tickCursorSnapshot) publishedCursorRevision = tickCursorSnapshot.revision;
@@ -4132,6 +4183,7 @@ function startCollector(options) {
     return runTick(`client:${normalized}`, {
       todayOnly: true,
       targetClients: [normalized],
+      ...(options.wslScanEnabled === true ? { refreshWsl: true } : {}),
       // Only the self-synced clients have a sync to force; naming any other here
       // would be read by nothing.
       forceSelfSync: refreshOptions.forceSync === true && SELF_SYNCED_CLIENTS.has(normalized) ? [normalized] : null

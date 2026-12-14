@@ -264,3 +264,248 @@ test('wslStatus disabled when wslScanEnabled is false (no scan run)', async () =
   assert.equal(called, 0);
   assert.deepEqual(summary.wslStatus, { state: 'disabled', detected: [], withData: [] });
 });
+
+test('collectUsageOnce merges WSL2 history graphs into daily archive, totals, and streaks without double-counting today', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-wsl-history-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archivePath = path.join(dir, 'daily-history-calendars.json');
+
+  const now = new Date(2026, 11, 13, 21, 0, 0);
+  const wslToday = emptyPeriod();
+  wslToday.totalTokens = 250;
+  wslToday.clients = { antigravity: 250 };
+  wslToday.models = { 'gemini-4-neon': 250 };
+  wslToday.clientModels = { antigravity: { 'gemini-4-neon': 250 } };
+  const wslAll = emptyPeriod();
+  wslAll.totalTokens = 1050;
+  wslAll.clients = { antigravity: 1050 };
+  wslAll.models = { 'gemini-4-neon': 1050 };
+  wslAll.clientModels = { antigravity: { 'gemini-4-neon': 1050 } };
+
+  const hostGraph = {
+    contributions: [
+      {
+        date: '2026-12-08',
+        activeTimeMs: 1000,
+        clients: [{
+          client: 'antigravity-extension',
+          modelId: 'gemini-4-neon',
+          tokens: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+          cost: 0.1,
+          messages: 1
+        }]
+      },
+      {
+        date: '2026-12-13',
+        activeTimeMs: 2000,
+        clients: [{
+          client: 'antigravity-extension',
+          modelId: 'gemini-4-neon',
+          tokens: { input: 90, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+          cost: 0.09,
+          messages: 1
+        }]
+      }
+    ],
+    timeMetrics: { totalActiveTimeMs: 3000, longestContinuousMs: 1500, maxConcurrentSessions: 1, sessionCount: 2 }
+  };
+
+  const wslGraph = {
+    contributions: [
+      {
+        date: '2026-12-08',
+        activeTimeMs: 4000,
+        clients: [{
+          client: 'antigravity-extension',
+          modelId: 'gemini-4-neon',
+          tokens: { input: 350, output: 30, cacheRead: 0, cacheWrite: 0, reasoning: 20 },
+          cost: 0.4,
+          messages: 3
+        }]
+      },
+      {
+        date: '2026-12-09',
+        activeTimeMs: 5000,
+        clients: [{
+          client: 'antigravity-extension',
+          modelId: 'gemini-4-neon',
+          tokens: { input: 400, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+          cost: 0.4,
+          messages: 2
+        }]
+      },
+      {
+        date: '2026-12-13',
+        activeTimeMs: 6000,
+        clients: [{
+          client: 'antigravity-extension',
+          modelId: 'gemini-4-neon',
+          tokens: { input: 200, output: 30, cacheRead: 0, cacheWrite: 0, reasoning: 20 },
+          cost: 0.25,
+          messages: 2
+        }]
+      }
+    ],
+    timeMetrics: { totalActiveTimeMs: 15000, longestContinuousMs: 5000, maxConcurrentSessions: 2, sessionCount: 7 }
+  };
+
+  const summary = await collectUsageOnce({
+    clients: 'antigravity',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev-wsl-hist',
+    limitsEnabled: false,
+    projectsEnabled: false,
+    now,
+    historyEnabled: true,
+    includeHistory: true,
+    dailyHistoryArchiveEnabled: true,
+    dailyHistoryArchiveWriteEnabled: true,
+    dailyHistoryArchiveOptions: { path: archivePath },
+    runTokscale: async () => ({
+      entries: [{ client: 'antigravity-extension', sessionId: 'win-1', model: 'gemini-4-neon', input: 90, output: 0, cost: 0.09 }]
+    }),
+    runGraph: async () => hostGraph,
+    collectWslUsage: async () => ({
+      bundle: { today: wslToday, month: wslAll, allTime: wslAll },
+      detected: ['antigravity']
+    }),
+    collectWslHistory: async () => ({ graphs: [wslGraph] })
+  });
+
+  const byDate = Object.fromEntries(summary.history.daily.map((d) => [d.date, d]));
+  // Same-day host (100) + WSL2 (400) must SUM, never MAX
+  assert.equal(byDate['2026-12-08'].tokens, 500);
+  assert.equal(byDate['2026-12-08'].perClient.antigravity.tokens, 500);
+  // WSL2-only day (2026-12-09) must be retained in history
+  assert.equal(byDate['2026-12-09'].tokens, 400);
+  assert.equal(byDate['2026-12-09'].perClient.antigravity.tokens, 400);
+  // Today host (90) + WSL2 (250) = 340, NOT double-counted with liveDays
+  assert.equal(byDate['2026-12-13'].tokens, 340);
+  assert.equal(summary.today.totalTokens, 340);
+  assert.equal(summary.history.summary.totalTokens, 1240);
+  assert.equal(summary.history.summary.activeDays, 3);
+  assert.equal(summary.history.summary.activeTimeMs, 18000);
+});
+
+test('collectUsageOnce merges WSL2 history when archive is disabled and skips WSL history when wslScanEnabled is false', async () => {
+  const now = new Date(2026, 11, 13, 21, 0, 0);
+  const hostGraph = {
+    contributions: [{
+      date: '2026-12-08',
+      activeTimeMs: 1000,
+      clients: [{ client: 'antigravity', modelId: 'm1', tokens: { input: 100 }, cost: 0.1, messages: 1 }]
+    }]
+  };
+  const wslGraph = {
+    contributions: [{
+      date: '2026-12-08',
+      activeTimeMs: 2500,
+      clients: [{ client: 'antigravity-extension', modelId: 'm1', tokens: { input: 200 }, cost: 0.2, messages: 2 }]
+    }]
+  };
+
+  const withWsl = await collectUsageOnce({
+    clients: 'antigravity',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev-no-archive',
+    limitsEnabled: false,
+    projectsEnabled: false,
+    now,
+    historyEnabled: true,
+    includeHistory: true,
+    dailyHistoryArchiveEnabled: false,
+    runTokscale: async () => ({ entries: [] }),
+    runGraph: async () => hostGraph,
+    collectWslUsage: async () => ({ bundle: bundleWith(0), detected: [] }),
+    collectWslHistory: async () => ({ graphs: [wslGraph] })
+  });
+  assert.equal(withWsl.history.summary.totalTokens, 300);
+  assert.equal(withWsl.history.daily[0].perClient.antigravity.tokens, 300);
+
+  let wslHistoryCalls = 0;
+  const withoutWsl = await collectUsage({
+    clients: 'antigravity',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev-no-wsl',
+    limitsEnabled: false,
+    projectsEnabled: false,
+    wslScanEnabled: false,
+    now,
+    historyEnabled: true,
+    includeHistory: true,
+    dailyHistoryArchiveEnabled: false,
+    runTokscale: async () => ({ entries: [] }),
+    runGraph: async () => hostGraph,
+    collectWslHistory: async () => { wslHistoryCalls += 1; return { graphs: [wslGraph] }; }
+  });
+  assert.equal(wslHistoryCalls, 0);
+  assert.equal(withoutWsl.history.summary.totalTokens, 100);
+});
+
+test('startCollector persists refreshed WSL anchor on refreshWsl and refreshClient updates WSL', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpShared = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-wsl-anchor-persist-'));
+  const originalSharedDir = process.env.TOKEN_MONITOR_SHARED_DIR;
+  process.env.TOKEN_MONITOR_SHARED_DIR = tmpShared;
+  t.after(() => {
+    if (originalSharedDir === undefined) delete process.env.TOKEN_MONITOR_SHARED_DIR;
+    else process.env.TOKEN_MONITOR_SHARED_DIR = originalSharedDir;
+    fs.rmSync(tmpShared, { recursive: true, force: true });
+  });
+
+  const { startCollector } = require('../../src/shared/collector');
+  let wslTokens = 10;
+  let wslCalls = 0;
+  const updates = [];
+  const handle = startCollector({
+    clients: 'claude,gemini',
+    allTimeSince: '2024-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev-wsl-persist',
+    agentVersion: 'test',
+    limitsEnabled: false,
+    historyEnabled: false,
+    projectsEnabled: false,
+    watchEnabled: false,
+    wslScanEnabled: true,
+    intervalMs: 60 * 60 * 1000,
+    homeDir: tmpShared,
+    pricingCatalogTimers: { setTimeout: () => 1, clearTimeout() {} },
+    runTokscale: windowsTokscale,
+    collectWslUsage: async () => {
+      wslCalls += 1;
+      return { bundle: bundleWith(wslTokens), detected: ['gemini'] };
+    },
+    probeWslState: () => 'ok',
+    onUpdate: (summary) => updates.push(summary)
+  });
+  t.after(() => handle.stop());
+
+  const waitUntil = (pred) => new Promise((resolve, reject) => {
+    const deadline = Date.now() + 2000;
+    const timer = setInterval(() => {
+      if (pred()) { clearInterval(timer); resolve(); }
+      else if (Date.now() > deadline) { clearInterval(timer); reject(new Error('timeout')); }
+    }, 5);
+  });
+
+  await waitUntil(() => updates.length >= 1);
+  assert.equal(wslCalls, 1);
+  const anchorFile = path.join(tmpShared, 'collector-anchor.json');
+  assert.equal(JSON.parse(fs.readFileSync(anchorFile, 'utf8')).wslBundle.today.totalTokens, 10);
+
+  // refreshClient should rescan WSL when wslScanEnabled is true and persist the updated wslBundle
+  wslTokens = 45;
+  await handle.refreshClient('gemini');
+  assert.equal(wslCalls, 2);
+  assert.equal(updates.at(-1).today.clients.gemini, 45);
+  assert.equal(JSON.parse(fs.readFileSync(anchorFile, 'utf8')).wslBundle.today.totalTokens, 45);
+});

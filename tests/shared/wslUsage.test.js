@@ -629,3 +629,109 @@ test('collectWslUsage prefers native in-WSL tokscale for SQLite tools and falls 
   assert.equal(fallbackUsed, 3);
   assert.equal(fallback.bundle.today.clients.antigravity, 5);
 });
+
+test('runNativeWslTokscaleGraph runs offline cache-only graph with expanded clients', async () => {
+  const { runNativeWslTokscaleGraph } = require('../../src/shared/wslUsage');
+  const calls = [];
+  const graph = await runNativeWslTokscaleGraph({
+    distro: 'Ubuntu-26.04',
+    posixHome: '/home/leeys',
+    bin: '/home/leeys/.cache/token-monitor/bin/tokscale',
+    clients: 'antigravity,codex',
+    commandTimeoutMs: 5000,
+    offline: true,
+    timeZone: 'America/Los_Angeles'
+  }, {
+    spawnWsl: async (args, opts) => {
+      calls.push({ args, opts });
+      return JSON.stringify({
+        contributions: [{
+          date: '2026-12-09',
+          clients: [{
+            client: 'antigravity-extension',
+            modelId: 'gemini-4-neon',
+            tokens: { input: 100, output: 20, cacheRead: 300, cacheWrite: 0, reasoning: 10 },
+            cost: 0.5,
+            messages: 2
+          }]
+        }]
+      });
+    }
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, [
+    '-d', 'Ubuntu-26.04', '--',
+    'env', 'TOKSCALE_PRICING_CACHE_ONLY=1',
+    '/home/leeys/.cache/token-monitor/bin/tokscale',
+    '--offline', 'graph',
+    '--bucket-timezone', 'America/Los_Angeles',
+    '--client', 'antigravity,antigravity-cli,antigravity-extension,codex',
+    '--no-spinner',
+    '--home', '/home/leeys'
+  ]);
+  assert.equal(graph.contributions.length, 1);
+  assert.equal(graph.contributions[0].date, '2026-12-09');
+});
+
+test('collectWslHistory prefers native in-WSL graph and falls back to host runGraph', async () => {
+  const { collectWslHistory } = require('../../src/shared/wslUsage');
+  const home = '\\\\wsl$\\Ubuntu-26.04\\home\\leeys';
+  const deps = {
+    platform: 'win32',
+    exec: (cmd) => (cmd === 'reg' ? 'Lxss' : Buffer.from('Ubuntu-26.04\n', 'utf8')),
+    readdirSync: () => ['leeys'],
+    existsSync: (p) => p === `${home}\\.gemini\\antigravity\\conversations`
+  };
+  const nativeCalls = [];
+  let hostCalls = 0;
+  const nativeResult = await collectWslHistory({
+    clients: 'antigravity,reasonix,catpaw',
+    commandTimeoutMs: 5000,
+    timeZone: 'America/Los_Angeles',
+    runGraph: async () => {
+      hostCalls += 1;
+      return { contributions: [] };
+    }
+  }, {
+    ...deps,
+    runWslTokscaleGraph: async (args) => {
+      nativeCalls.push(args);
+      return {
+        contributions: [{
+          date: '2026-12-09',
+          clients: [{
+            client: 'antigravity-extension',
+            modelId: 'gemini-4-neon',
+            tokens: { input: 500, output: 50, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+            cost: 0.2,
+            messages: 1
+          }]
+        }]
+      };
+    }
+  });
+  assert.equal(hostCalls, 0);
+  assert.equal(nativeCalls.length, 1);
+  assert.equal(nativeCalls[0].clients, 'antigravity');
+  assert.equal(nativeCalls[0].distro, 'Ubuntu-26.04');
+  assert.equal(nativeCalls[0].posixHome, '/home/leeys');
+  assert.equal(nativeResult.graphs.length, 1);
+
+  const fallbackCalls = [];
+  const fallbackResult = await collectWslHistory({
+    clients: 'antigravity',
+    commandTimeoutMs: 5000,
+    timeZone: 'America/Los_Angeles',
+    runGraph: async (args) => {
+      fallbackCalls.push(args);
+      return { contributions: [{ date: '2026-12-10', clients: [] }] };
+    }
+  }, {
+    ...deps,
+    runWslTokscaleGraph: async () => { throw new Error('linux binary unavailable'); }
+  });
+  assert.equal(fallbackCalls.length, 1);
+  assert.deepEqual(fallbackCalls[0].flags, ['--home', home]);
+  assert.equal(fallbackResult.graphs.length, 1);
+  assert.equal(fallbackResult.graphs[0].contributions[0].date, '2026-12-10');
+});
